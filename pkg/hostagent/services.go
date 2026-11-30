@@ -521,7 +521,7 @@ func (agent *HostAgent) serviceDeleted(obj interface{}) {
 		agent.deleteServIpFromEp(u)
 		agent.scheduleSyncEps()
 	}
-	agent.handleObjectDeleteForSnat(obj)
+	agent.handleObjectDeleteForSnat(as)
 }
 
 func (agent *HostAgent) updateAllServices() {
