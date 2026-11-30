@@ -333,46 +333,44 @@ func (cont *AciController) snatFullSync() {
 }
 
 func (cont *AciController) validateCr(cr *snatpolicy.SnatPolicy) (bool, string) {
+	incomingNetworks := make([]*net.IPNet, 0, len(cr.Spec.SnatIp))
+	for _, ip := range cr.Spec.SnatIp {
+		_, network, err := parseIP(ip)
+		if err != nil {
+			return false, fmt.Sprintf("Invalid incoming SnatIP %s", ip)
+		}
+		incomingNetworks = append(incomingNetworks, network)
+	}
+
 	cont.indexMutex.Lock()
 	snatPolicyCache := make(map[string]*ContSnatPolicy)
 	for k, v := range cont.snatPolicyCache {
 		snatPolicyCache[k] = v
 	}
 	cont.indexMutex.Unlock()
-	if len(cont.snatPolicyCache) >= 1 {
-		cr_labels := cr.Spec.Selector.Labels
-		cr_ns := cr.Spec.Selector.Namespace
-		for key, item := range snatPolicyCache {
-			if cr.ObjectMeta.Name != key {
-				if (len(item.Selector.Labels) == 0) && (len(cr_labels) == 0) &&
-					(cr_ns == item.Selector.Namespace) {
-					return false, fmt.Sprintf(
-						"Namespace is conflicting with the snatpolicy %s",
-						cr.ObjectMeta.Name)
-				}
-				for _, val := range item.SnatIp {
-					_, net1, _ := parseIP(val)
-					for _, ip := range cr.Spec.SnatIp {
-						_, net2, err := parseIP(ip)
-						if err != nil {
-							return false, fmt.Sprintf(
-								"Invalid incoming SnatIP %s", ip)
-						}
-						if net2.Contains(net1.IP) || net1.Contains(net2.IP) {
-							return false, fmt.Sprintf(
-								"SnatIP's are conflicting with the snatpolicy %s",
-								cr.ObjectMeta.Name)
-						}
+
+	crLabels := cr.Spec.Selector.Labels
+	crNamespace := cr.Spec.Selector.Namespace
+	for key, item := range snatPolicyCache {
+		if cr.ObjectMeta.Name != key {
+			if len(item.Selector.Labels) == 0 && len(crLabels) == 0 &&
+				crNamespace == item.Selector.Namespace {
+				return false, fmt.Sprintf(
+					"Namespace is conflicting with the snatpolicy %s",
+					cr.ObjectMeta.Name)
+			}
+			if len(incomingNetworks) == 0 {
+				continue
+			}
+			for _, val := range item.SnatIp {
+				_, existingNetwork, _ := parseIP(val)
+				for _, incomingNetwork := range incomingNetworks {
+					if incomingNetwork.Contains(existingNetwork.IP) || existingNetwork.Contains(incomingNetwork.IP) {
+						return false, fmt.Sprintf(
+							"SnatIP's are conflicting with the snatpolicy %s",
+							cr.ObjectMeta.Name)
 					}
 				}
-			}
-		}
-	} else {
-		for _, ip := range cr.Spec.SnatIp {
-			_, _, err := parseIP(ip)
-			if err != nil {
-				return false, fmt.Sprintf(
-					"Invalid incoming SnatIP %s", ip)
 			}
 		}
 	}
