@@ -347,7 +347,10 @@ func (agent *HostAgent) handleSnatUpdate(policy *snatpolicy.SnatPolicy) {
 		selector := labels.SelectorFromSet(policy.Spec.Selector.Labels)
 		cache.ListAll(agent.serviceInformer.GetIndexer(), selector,
 			func(servobj interface{}) {
-				services = append(services, servobj.(*v1.Service))
+				service := servobj.(*v1.Service)
+				if service.Spec.Type == v1.ServiceTypeLoadBalancer && service.Spec.Selector != nil {
+					services = append(services, service)
+				}
 			})
 		// list the pods and apply the policy at service target
 		for _, service := range services {
@@ -641,10 +644,21 @@ func (agent *HostAgent) snaGlobalInfoChanged(snatobj interface{}, logger *logrus
 	}
 	logger.Debug("Snat Global info Changed...")
 	globalInfo := snat.Spec.GlobalInfos
+	affectedPodUIDs := make(map[string]bool)
+	if oldInfos, exists := agent.opflexSnatGlobalInfos[agent.config.NodeName]; exists {
+		for _, info := range oldInfos {
+			for podUID := range agent.snatPods[info.SnatPolicyName] {
+				affectedPodUIDs[podUID] = true
+			}
+		}
+	}
 	// This case is possible when all the pods will be deleted from that node
 	for nodename := range agent.opflexSnatGlobalInfos {
 		if _, ok := globalInfo[nodename]; !ok {
 			delete(agent.opflexSnatGlobalInfos, nodename)
+			if nodename == agent.config.NodeName {
+				updateLocalInfo = true
+			}
 			syncSnat = true
 		}
 	}
@@ -719,14 +733,17 @@ func (agent *HostAgent) snaGlobalInfoChanged(snatobj interface{}, logger *logrus
 		agent.scheduleSyncSnats()
 	}
 	if updateLocalInfo {
-		var poduids []string
 		for _, v := range agent.opflexSnatGlobalInfos[agent.config.NodeName] {
-			for uuid := range agent.snatPods[v.SnatPolicyName] {
-				poduids = append(poduids, uuid)
+			for podUID := range agent.snatPods[v.SnatPolicyName] {
+				affectedPodUIDs[podUID] = true
 			}
 		}
-		agent.log.Debug("Updating EpFile GlobalInfo Context: ", poduids)
-		agent.updateEpFiles(poduids)
+		podUIDs := make([]string, 0, len(affectedPodUIDs))
+		for podUID := range affectedPodUIDs {
+			podUIDs = append(podUIDs, podUID)
+		}
+		agent.log.Debug("Updating EpFile GlobalInfo Context: ", podUIDs)
+		agent.updateEpFiles(podUIDs)
 	}
 }
 
@@ -1043,7 +1060,16 @@ func (agent *HostAgent) compare(plcy1, plcy2 string) bool {
 // labels matching policyLabels (the SNAT policy's selector) AND a pod selector
 // that matches podLabels (the labels on the pod/deployment being evaluated).
 // ie, if the pod is an endpoint of any service that matches the SNAT policy selector.
-func (agent *HostAgent) hasMatchingService(namespace string, podLabels map[string]string, policyLabels map[string]string) bool {
+func (agent *HostAgent) hasMatchingService(namespace string, podLabels map[string]string, policyLabels map[string]string, excludedServices ...*v1.Service) bool {
+	return agent.hasMatchingServiceType(namespace, podLabels, policyLabels, "", excludedServices...)
+}
+
+func (agent *HostAgent) hasMatchingLoadBalancerService(namespace string, podLabels map[string]string, policyLabels map[string]string, excludedServices ...*v1.Service) bool {
+	return agent.hasMatchingServiceType(namespace, podLabels, policyLabels,
+		v1.ServiceTypeLoadBalancer, excludedServices...)
+}
+
+func (agent *HostAgent) hasMatchingServiceType(namespace string, podLabels map[string]string, policyLabels map[string]string, serviceType v1.ServiceType, excludedServices ...*v1.Service) bool {
 	found := false
 	selector := labels.SelectorFromSet(labels.Set(policyLabels))
 	cache.ListAllByNamespace(agent.serviceInformer.GetIndexer(), namespace, selector,
@@ -1052,6 +1078,14 @@ func (agent *HostAgent) hasMatchingService(namespace string, podLabels map[strin
 				return
 			}
 			service := servobj.(*v1.Service)
+			if serviceType != "" && service.Spec.Type != serviceType {
+				return
+			}
+			for _, excluded := range excludedServices {
+				if service.Namespace == excluded.Namespace && service.Name == excluded.Name && service.UID == excluded.UID {
+					return
+				}
+			}
 			if service.Spec.Selector != nil {
 				svcSelector := labels.SelectorFromSet(service.Spec.Selector)
 				if svcSelector.Matches(labels.Set(podLabels)) {
@@ -1079,25 +1113,32 @@ func (agent *HostAgent) getMatchingSnatPolicy(obj interface{}) (snatPolicyNames 
 	name := metadata.GetName()
 	res := getResourceType(obj)
 	for _, item := range agent.snatPolicyCache {
+		if len(item.Spec.SnatIp) == 0 {
+			if item.Spec.Selector.Namespace != "" && item.Spec.Selector.Namespace != namespace {
+				continue
+			}
+			switch object := obj.(type) {
+			case *v1.Service:
+				selector := labels.SelectorFromSet(item.Spec.Selector.Labels)
+				if object.Spec.Type == v1.ServiceTypeLoadBalancer && object.Spec.Selector != nil &&
+					selector.Matches(labels.Set(object.Labels)) {
+					snatPolicyNames[item.ObjectMeta.Name] = append(snatPolicyNames[item.ObjectMeta.Name], SERVICE)
+				}
+			case *v1.Pod:
+				if agent.hasMatchingLoadBalancerService(namespace, label, item.Spec.Selector.Labels) {
+					snatPolicyNames[item.ObjectMeta.Name] = append(snatPolicyNames[item.ObjectMeta.Name], SERVICE)
+				}
+			}
+			continue
+		}
 		// check for empty policy selctor
 		if reflect.DeepEqual(item.Spec.Selector, snatpolicy.PodSelector{}) {
 			snatPolicyNames[item.ObjectMeta.Name] =
 				append(snatPolicyNames[item.ObjectMeta.Name], CLUSTER)
 		} else if len(item.Spec.Selector.Labels) == 0 &&
 			item.Spec.Selector.Namespace == namespace { // check policy matches namespace
-			if len(item.Spec.SnatIp) == 0 {
-				// Namespace-scoped no-SnatIp policy: mark as SERVICE if the
-				// object is a service itself, or if the pod is selected by
-				// any service in the namespace.
-				if res == SERVICE || (res == POD &&
-					agent.hasMatchingService(namespace, label, item.Spec.Selector.Labels)) {
-					snatPolicyNames[item.ObjectMeta.Name] =
-						append(snatPolicyNames[item.ObjectMeta.Name], SERVICE)
-				}
-			} else if len(item.Spec.SnatIp) > 0 {
-				snatPolicyNames[item.ObjectMeta.Name] =
-					append(snatPolicyNames[item.ObjectMeta.Name], NAMESPACE)
-			}
+			snatPolicyNames[item.ObjectMeta.Name] =
+				append(snatPolicyNames[item.ObjectMeta.Name], NAMESPACE)
 		} else { //Check Policy matches the labels on the Object
 			if (item.Spec.Selector.Namespace != "" &&
 				item.Spec.Selector.Namespace == namespace) ||
@@ -1200,6 +1241,41 @@ func (agent *HostAgent) isPresentInOpflexSnatLocalInfos(poduids []string, res Re
 	return seen
 }
 
+func (agent *HostAgent) reconcileServiceBackedPods(namespace string, changedPod *v1.Pod) {
+	var changedPods []string
+	for name, policy := range agent.snatPolicyCache {
+		if len(policy.Spec.SnatIp) != 0 ||
+			(policy.Spec.Selector.Namespace != "" && policy.Spec.Selector.Namespace != namespace) {
+			continue
+		}
+		reconcilePod := func(obj interface{}) {
+			pod := obj.(*v1.Pod)
+			if pod.Spec.NodeName != agent.config.NodeName || pod.Status.Phase == v1.PodSucceeded {
+				return
+			}
+			podUID := string(pod.UID)
+			present := agent.snatPods[name][podUID]&SERVICE != 0
+			matches := agent.hasMatchingLoadBalancerService(namespace, pod.Labels, policy.Spec.Selector.Labels)
+			if matches && !present {
+				agent.applyPolicy([]string{podUID}, SERVICE, name)
+				changedPods = append(changedPods, podUID)
+			} else if !matches && present {
+				agent.deleteSnatLocalInfo(podUID, SERVICE, name)
+				changedPods = append(changedPods, podUID)
+			}
+		}
+		if changedPod != nil {
+			reconcilePod(changedPod)
+		} else {
+			cache.ListAllByNamespace(agent.podInformer.GetIndexer(), namespace, labels.Everything(), reconcilePod)
+		}
+	}
+	if len(changedPods) > 0 {
+		agent.updateEpFiles(changedPods)
+		agent.scheduleSyncNodeInfo()
+	}
+}
+
 func (agent *HostAgent) handleObjectUpdateForSnat(obj interface{}) {
 	if getResourceType(obj) == POD {
 		if obj.(*v1.Pod).Status.Phase == v1.PodSucceeded {
@@ -1297,6 +1373,10 @@ func (agent *HostAgent) handleObjectUpdateForSnat(obj interface{}) {
 	if sync {
 		agent.scheduleSyncNodeInfo()
 	}
+	if metadata, err := meta.Accessor(obj); err == nil && (getResourceType(obj) == SERVICE || getResourceType(obj) == POD) {
+		pod, _ := obj.(*v1.Pod)
+		agent.reconcileServiceBackedPods(metadata.GetNamespace(), pod)
+	}
 }
 
 func (agent *HostAgent) handleObjectDeleteForSnat(obj interface{}) {
@@ -1314,11 +1394,32 @@ func (agent *HostAgent) handleObjectDeleteForSnat(obj interface{}) {
 		agent.log.Infof("Handle snatpolicy as object deleted: %s, ObjectKey: %s", name, objKey)
 		agent.snatPolicyCacheMutex.RLock()
 		poduids, _ := agent.getPodsMatchingObject(obj, name)
+		retainedPods := make(map[string]bool)
+		if service, isService := obj.(*v1.Service); isService {
+			if policy, exists := agent.snatPolicyCache[name]; exists {
+				cache.ListAllByNamespace(agent.podInformer.GetIndexer(), service.Namespace,
+					labels.SelectorFromSet(service.Spec.Selector), func(podobj interface{}) {
+						pod := podobj.(*v1.Pod)
+						if pod.Spec.NodeName != agent.config.NodeName {
+							return
+						}
+						matchesAnotherService := agent.hasMatchingService(
+							pod.Namespace, pod.Labels, policy.Spec.Selector.Labels, service)
+						if len(policy.Spec.SnatIp) == 0 {
+							matchesAnotherService = agent.hasMatchingLoadBalancerService(
+								pod.Namespace, pod.Labels, policy.Spec.Selector.Labels, service)
+						}
+						if matchesAnotherService {
+							retainedPods[string(pod.UID)] = true
+						}
+					})
+			}
+		}
 		agent.snatPolicyCacheMutex.RUnlock()
 		for _, uid := range poduids {
 			if getResourceType(obj) == SERVICE {
 				for _, res := range resources {
-					if res == SERVICE {
+					if res == SERVICE && !retainedPods[uid] {
 						agent.deleteSnatLocalInfo(uid, res, name)
 						agent.log.Debug("Service deleted update the localInfo: ", name)
 					}
