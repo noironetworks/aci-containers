@@ -357,6 +357,59 @@ func TestSnatPolicyValidateCr(t *testing.T) {
 	cont.stop()
 }
 
+func TestSnatPolicyValidationWithEmptyServicePolicy(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		cacheKey string
+		snatIPs  []string
+		expected snatpolicy.PolicyState
+	}{
+		{name: "invalid-after-service-policy", cacheKey: "service-policy", snatIPs: []string{"10.4.2.256"}, expected: snatpolicy.Failed},
+		{name: "invalid-after-valid-ip", cacheKey: "service-policy", snatIPs: []string{"10.4.2.3", "10.4.2.256"}, expected: snatpolicy.Failed},
+		{name: "invalid-self-cache", cacheKey: "incoming", snatIPs: []string{"10.4.2.256"}, expected: snatpolicy.Failed},
+		{name: "valid-after-service-policy", cacheKey: "service-policy", snatIPs: []string{"10.4.2.3"}, expected: snatpolicy.Ready},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cont := testController()
+			cont.snatPolicyCache[test.cacheKey] = &ContSnatPolicy{
+				Selector: ContPodSelector{Namespace: "service-namespace"},
+			}
+			policy := testsnatpolicy("incoming", "other-namespace", "", test.snatIPs, nil)
+			policy.Status.State = ""
+			assert.NoError(t, cont.snatIndexer.Add(policy))
+
+			assert.False(t, cont.handleSnatUpdate(policy))
+			assert.Equal(t, test.expected, policy.Status.State)
+		})
+	}
+}
+
+func TestSnatPolicyValidationPreservesIPConflicts(t *testing.T) {
+	cont := testController()
+	cont.snatPolicyCache["existing"] = &ContSnatPolicy{
+		SnatIp:   []string{"10.4.2.0/24", "2001:db8::/64"},
+		Selector: ContPodSelector{Namespace: "existing-namespace"},
+	}
+	for _, test := range []struct {
+		name  string
+		ip    string
+		valid bool
+	}{
+		{name: "overlapping-ipv4", ip: "10.4.2.3", valid: false},
+		{name: "overlapping-ipv6", ip: "2001:db8::1", valid: false},
+		{name: "non-overlapping", ip: "10.4.3.3", valid: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			policy := testsnatpolicy("incoming", "other-namespace", "", []string{test.ip}, nil)
+			valid, reason := cont.validateCr(policy)
+			assert.Equal(t, test.valid, valid, reason)
+			if !test.valid {
+				assert.Contains(t, reason, "conflicting")
+			}
+		})
+	}
+}
+
 func TestSnatPolicyLogger(t *testing.T) {
 	logger := SnatPolicyLogger(&logrus.Logger{}, &snatpolicy.SnatPolicy{ObjectMeta: metav1.ObjectMeta{Name: "testpolicy", Namespace: "testns"}, Spec: snatpolicy.SnatPolicySpec{SnatIp: []string{"10.10.1.114"}}})
 	assert.Equal(t, "testpolicy", logger.Data["name"])
