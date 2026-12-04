@@ -13,6 +13,8 @@ permissions:
 
 env:
   GO_VERSION: "1.26.10"
+  CICD_COMMIT: 99601dd486998feda22c22f588e04f116d43e916
+  CI_IMAGE_WORKFLOW: aci-containers-images.yml
 
 concurrency:
   group: ${{ startsWith(github.ref, 'refs/tags/') && format('aci-containers-release-{0}', github.ref) || format('aci-containers-tests-{0}', github.event.pull_request.number || github.ref) }}
@@ -21,9 +23,7 @@ concurrency:
 jobs:
   unit-tests:
     name: aci-containers unit tests
-    needs: select-ci-provider
     if: >-
-      needs.select-ci-provider.outputs.run-gha == 'true' &&
       (github.event_name == 'pull_request' ||
        (github.event_name == 'push' &&
         github.event.deleted == false &&
@@ -73,7 +73,11 @@ jobs:
           {
             echo "### aci-containers unit tests"
             echo
+            # Markdown backticks are literal in this printf format.
+            # shellcheck disable=SC2016
             printf 'Tested commit: `%s`\n\n' "${GITHUB_SHA}"
+            # Markdown backticks are literal in this printf format.
+            # shellcheck disable=SC2016
             printf 'Test result: `%s`\n\n' "${UNIT_TEST_RESULT}"
             if ((${#profiles[@]} > 0)); then
               echo '| Coverage profile | Statement coverage |'
@@ -82,8 +86,12 @@ jobs:
                 report="${UT_ARTIFACT_DIR}/${profile}-summary.txt"
                 if go tool cover -func="${profile}" >"${report}" 2>&1; then
                   coverage="$(awk '$1 == "total:" { print $NF }' "${report}")"
+                  # Markdown backticks are literal in this printf format.
+                  # shellcheck disable=SC2016
                   printf '| `%s` | %s |\n' "${profile}" "${coverage}"
                 else
+                  # Markdown backticks are literal in this printf format.
+                  # shellcheck disable=SC2016
                   printf '| `%s` | Unavailable; see artifact |\n' "${profile}"
                 fi
               done
@@ -103,57 +111,24 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  select-ci-provider:
-    name: Select CI provider
+  validate-source:
+    name: Validate release tag
+    if: github.event_name == 'push' && github.event.deleted == false && github.repository == 'noironetworks/aci-containers' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     outputs:
-      run-gha: ${{ steps.selector.outputs.run_gha }}
-    steps:
-      - name: Check out source configuration
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Read CI provider from Travis configuration
-        id: selector
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          mapfile -t providers < <(
-            awk -F: '$1 ~ /^[[:space:]]*-[[:space:]]*CI_PROVIDER[[:space:]]*$/ {
-              value = $2
-              gsub(/[[:space:]]/, "", value)
-              sub(/#.*/, "", value)
-              print value
-            }' .travis.yml
-          )
-          if ((${#providers[@]} != 1)); then
-            echo "::error:: .travis.yml must define CI_PROVIDER exactly once"
-            exit 1
-          fi
-          provider="${providers[0]}"
-          case "${provider}" in
-            gha) run_gha=true ;;
-            travis) run_gha=false ;;
-            *) echo "::error:: CI_PROVIDER must be 'gha' or 'travis'"; exit 1 ;;
-          esac
-          echo "run_gha=${run_gha}" >> "${GITHUB_OUTPUT}"
-
-  build-and-publish:
-    name: Build and publish images
-    needs: select-ci-provider
-    if: needs.select-ci-provider.outputs.run-gha == 'true' && github.event_name == 'push' && github.event.deleted == false && github.repository == 'noironetworks/aci-containers' && startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
+      release-tag: ${{ steps.source.outputs.release_tag }}
+      source-sha: ${{ steps.source.outputs.source_sha }}
+      tag-object: ${{ steps.source.outputs.tag_object }}
+      date-tag: ${{ steps.source.outputs.date_tag }}
+      upstream-id: ${{ steps.source.outputs.upstream_id }}
+      base-digest: ${{ steps.source.outputs.base_digest }}
+      skip-status: ${{ steps.source.outputs.skip_status }}
     env:
       SOURCE_BRANCH: ${{ vars.SOURCE_BRANCH || 'mmr-6.1.1' }}
       UPSTREAM_ID: ${{ vars.UPSTREAM_ID }}
-      CICD_BRANCH: ${{ vars.CICD_BRANCH || 'mmr-6.1.1' }}
       SKIP_CICD_STATUS: ${{ vars.SKIP_CICD_STATUS || 'true' }}
-      CI_ARTIFACT_DIR: ci-artifacts
-      DOCKER_BUILDKIT: "1"
-      GOPROXY: "https://proxy.golang.org|https://goproxy.io|direct"
-
+      EXPECTED_OPFLEX_BASE_DIGEST: ${{ vars.MMR611_OPFLEX_BASE_DIGEST }}
     steps:
       - name: Check out tagged source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -162,7 +137,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate release source and prepare compatibility environment
+      - name: Validate annotated tag and branch head
+        id: source
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -175,27 +151,76 @@ jobs:
           [[ "${SKIP_CICD_STATUS}" == "true" || "${SKIP_CICD_STATUS}" == "false" ]] || {
             echo "::error::SKIP_CICD_STATUS must be true or false"; exit 1;
           }
+          [[ "${EXPECTED_OPFLEX_BASE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Prepared ACI builds require the approved EXPECTED_OPFLEX_BASE_DIGEST"; exit 1;
+          }
+          tag_ref="refs/tags/${GITHUB_REF_NAME}"
           git fetch --force --no-tags origin \
-            "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" \
+            "+${tag_ref}:${tag_ref}" \
             "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}"
-          [[ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")" == "tag" ]] || {
+          [[ "$(git cat-file -t "${tag_ref}")" == "tag" ]] || {
             echo "::error::Release tag must be annotated"; exit 1;
           }
-          commit="$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")"
+          commit="$(git rev-parse "${tag_ref}^{commit}")"
           [[ "${commit}" == "$(git rev-parse HEAD)" ]] || {
             echo "::error::Release tag moved after this run was queued"; exit 1;
           }
           [[ "${commit}" == "$(git rev-parse "refs/remotes/origin/${SOURCE_BRANCH}")" ]] || {
             echo "::error::Release tag must point to current ${SOURCE_BRANCH} head"; exit 1;
           }
+          tag_object="$(git rev-parse "${tag_ref}")"
+          date_tag="$(TZ=UTC git for-each-ref --format='%(taggerdate:format-local:%m%d%y)' "${tag_ref}")"
+          [[ "${tag_object}" =~ ^[0-9a-f]{40}$ && "${date_tag}" =~ ^[0-9]{6}$ ]] || {
+            echo "::error::Cannot resolve annotated tag identity and date"; exit 1;
+          }
           {
-            echo "TRAVIS_TAG=${GITHUB_REF_NAME}"
-            echo "TRAVIS_COMMIT=${commit}"
-            echo "TRAVIS_BUILD_NUMBER=${GITHUB_RUN_NUMBER}"
-            echo "TRAVIS_REPO_SLUG=${GITHUB_REPOSITORY}"
-            echo "TRAVIS_JOB_WEB_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo "GHA_TRIGGER_TAG=${GITHUB_REF_NAME}"
-            echo "GHA_DATE_TAG=$(date -u +%m%d%y)"
+            echo "release_tag=${GITHUB_REF_NAME}"
+            echo "source_sha=${commit}"
+            echo "tag_object=${tag_object}"
+            echo "date_tag=${date_tag}"
+            echo "upstream_id=${UPSTREAM_ID}"
+            echo "base_digest=${EXPECTED_OPFLEX_BASE_DIGEST}"
+            echo "skip_status=${SKIP_CICD_STATUS}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-and-publish:
+    name: Build and publish images
+    needs: [validate-source]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      status-artifact: ${{ steps.evidence.outputs.prepared == 'true' && steps.logs.outputs.artifact-id && format('aci-containers-images-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      evidence-run-attempt: ${{ github.run_attempt }}
+    env:
+      TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
+      TRAVIS_COMMIT: ${{ needs.validate-source.outputs.source-sha }}
+      TRAVIS_BUILD_NUMBER: ${{ github.run_number }}
+      TRAVIS_REPO_SLUG: ${{ github.repository }}
+      TRAVIS_JOB_WEB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      GHA_TRIGGER_TAG: ${{ github.ref_name }}
+      CI_EXPECTED_TAG_OBJECT: ${{ needs.validate-source.outputs.tag-object }}
+      GHA_DATE_TAG: ${{ needs.validate-source.outputs.date-tag }}
+      UPSTREAM_ID: ${{ needs.validate-source.outputs.upstream-id }}
+      CI_ARTIFACT_DIR: ci-artifacts
+      CI_EVIDENCE_MODE: prepared-v1
+      EXPECTED_OPFLEX_BASE_DIGEST: ${{ needs.validate-source.outputs.base-digest }}
+      CI_SCAN_POLICY: advisory
+      DOCKER_BUILDKIT: "1"
+      GOPROXY: "https://proxy.golang.org|https://goproxy.io|direct"
+    steps:
+      - name: Check out validated source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.validate-source.outputs.source-sha }}
+          persist-credentials: false
+      - name: Set up isolated registry directories
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          {
             echo "DOCKER_CONFIG=${RUNNER_TEMP}/aci-docker-config"
             echo "QUAY_NOIRO_DOCKER_CONFIG=${RUNNER_TEMP}/aci-quay-noiro-docker-config"
           } >> "${GITHUB_ENV}"
@@ -211,18 +236,27 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 -m pip install pyyaml pytz
-          if [[ "${SKIP_CICD_STATUS}" == "false" ]]; then
-            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
-              | sudo sh -s -- -b /usr/local/bin
-          fi
           cicd_dir="${RUNNER_TEMP}/cicd"
-          git clone --depth=1 --single-branch --branch "${CICD_BRANCH}" \
-            https://github.com/noironetworks/cicd.git "${cicd_dir}"
+          [[ "${CICD_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::CICD_COMMIT must pin a reviewed full commit SHA"; exit 1;
+          }
+          git init --quiet "${cicd_dir}"
+          git -C "${cicd_dir}" remote add origin https://github.com/noironetworks/cicd.git
+          git -C "${cicd_dir}" fetch --depth=1 origin "${CICD_COMMIT}"
+          git -C "${cicd_dir}" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "${cicd_dir}" rev-parse HEAD)" == "${CICD_COMMIT}" ]] || {
+            echo "::error::CICD checkout does not match reviewed pin"; exit 1;
+          }
           cicd_release="$(sed -nE 's/^RELEASE_TAG="([^"]+)"/\1/p' "${cicd_dir}/travis/globals.sh")"
           [[ "${cicd_release}" == "${TRAVIS_TAG}" ]] || {
             echo "::error::CICD release ${cicd_release} does not match ${TRAVIS_TAG}"; exit 1;
           }
           echo "CICD_DIR=${cicd_dir}" >> "${GITHUB_ENV}"
+
+      - name: Verify this is the latest release run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "${CICD_DIR}/travis/image_publication.py" check-current
 
       - name: Authenticate to image registries
         shell: bash
@@ -245,21 +279,52 @@ jobs:
           printf '%s' "${QUAY_NOIRO_TOKEN}" | DOCKER_CONFIG="${QUAY_NOIRO_DOCKER_CONFIG}" \
             docker login quay.io --username "${QUAY_NOIRO_USERNAME}" --password-stdin
 
-      - name: Build and publish through shared CICD scripts
+      - name: Build images through shared CICD scripts
+        id: build
         shell: bash
         env:
-          TRAVIS_TAGGER: ${{ secrets.GITHUBACTIONS_TAGGER }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
-          if [[ "${SKIP_CICD_STATUS}" == "false" ]]; then
-            : "${TRAVIS_TAGGER:?GITHUBACTIONS_TAGGER is required for status publication}"
-          fi
           mkdir -p "${CI_ARTIFACT_DIR}"
-          "${CICD_DIR}/travis/check-git-tag.sh"
-          "${CICD_DIR}/travis/build-push-aci-containers-images.sh" \
+          SKIP_CICD_STATUS=true "${CICD_DIR}/travis/build-push-aci-containers-images.sh" \
             2>&1 | tee "${CI_ARTIFACT_DIR}/build-and-publish.log"
 
-      - name: Upload build logs
+      - name: Remove registry credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "${RUNNER_TEMP}/aci-docker-config/config.json" \
+            "${RUNNER_TEMP}/aci-quay-noiro-docker-config/config.json"
+
+      - name: Prepare immutable image evidence
+        id: evidence
+        if: ${{ always() && (steps.build.outcome == 'success' || hashFiles('ci-artifacts/image-metadata.jsonl') != '') }}
+        shell: bash
+        env:
+          IMAGE_BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -Eeuo pipefail
+          [[ -s "${CI_ARTIFACT_DIR}/image-metadata.jsonl" ]] || {
+            echo "::error::Image build produced no nonempty image metadata"; exit 1;
+          }
+          args=()
+          if [[ "${IMAGE_BUILD_OUTCOME}" == success ]]; then
+            args+=(--expected-images "aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch")
+          fi
+          python3 "${CICD_DIR}/travis/ci_evidence.py" prepare-images \
+            --metadata "${CI_ARTIFACT_DIR}/image-metadata.jsonl" \
+            --bundle "${CI_ARTIFACT_DIR}/status-bundle" \
+            --release-tag "${TRAVIS_TAG}" --source-repository "${GITHUB_REPOSITORY}" \
+            --source-sha "${TRAVIS_COMMIT}" --run-id "${GITHUB_RUN_ID}" \
+            --run-number "${GITHUB_RUN_NUMBER}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --run-url "${TRAVIS_JOB_WEB_URL}" --trigger-tag "${GITHUB_REF_NAME}" \
+            --expected-build-base-digest "${EXPECTED_OPFLEX_BASE_DIGEST}" \
+            --upstream-id "${UPSTREAM_ID}" ${args[@]+"${args[@]}"}
+          echo "prepared=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload build logs and status evidence
+        id: logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -268,9 +333,58 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Remove registry credentials
-        if: always()
+  publish-status:
+    name: Publish retained image status
+    needs: [validate-source, build-and-publish]
+    if: ${{ !cancelled() && needs.validate-source.outputs.skip-status == 'false' && needs.build-and-publish.outputs.status-artifact != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
+      TRAVIS_COMMIT: ${{ needs.validate-source.outputs.source-sha }}
+      EVIDENCE_RUN_ATTEMPT: ${{ needs.build-and-publish.outputs.evidence-run-attempt }}
+      GHA_TRIGGER_TAG: ${{ github.ref_name }}
+      CI_EXPECTED_TAG_OBJECT: ${{ needs.validate-source.outputs.tag-object }}
+    steps:
+      - name: Download retained build evidence
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ needs.build-and-publish.outputs.status-artifact }}
+          path: ci-artifacts
+      - name: Check out reviewed status writer
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: noironetworks/cicd
+          ref: ${{ env.CICD_COMMIT }}
+          path: cicd
+          persist-credentials: false
+      - name: Verify status writer and install dependencies
         shell: bash
         run: |
-          rm -f -- "${RUNNER_TEMP}/aci-docker-config/config.json" \
-            "${RUNNER_TEMP}/aci-quay-noiro-docker-config/config.json"
+          set -Eeuo pipefail
+          [[ "$(git -C cicd rev-parse HEAD)" == "${CICD_COMMIT}" ]] || {
+            echo "::error::CICD checkout does not match reviewed pin"; exit 1;
+          }
+          python3 -m pip install 'PyYAML==6.0.2'
+      - name: Verify this is the latest release run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "cicd/travis/image_publication.py" check-current
+      - name: Publish prepared image status
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRAVIS_TAGGER: ${{ secrets.GITHUBACTIONS_TAGGER }}
+        run: |
+          set -Eeuo pipefail
+          python3 "cicd/travis/ci_evidence.py" publish \
+            --bundle ci-artifacts/status-bundle \
+            --expected-release-tag "${TRAVIS_TAG}" --expected-kind images \
+            --expected-stream "${TRAVIS_TAG}.z" \
+            --expected-source-repository "${GITHUB_REPOSITORY}" --expected-source-sha "${TRAVIS_COMMIT}" \
+            --expected-cicd-sha "${CICD_COMMIT}" --expected-run-id "${GITHUB_RUN_ID}" \
+            --expected-run-attempt "${EVIDENCE_RUN_ATTEMPT}" --expected-images "aci-containers-host,aci-containers-host-ovscni,aci-containers-controller,aci-containers-operator,aci-containers-webhook,aci-containers-certmanager,cnideploy,openvswitch" \
+            --repository https://github.com/noironetworks/cicd-status.git --branch main
