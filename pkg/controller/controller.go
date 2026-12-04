@@ -166,6 +166,10 @@ type AciController struct {
 	namedPortServiceIndex map[string]*namedPortServiceIndexEntry
 	// index of ip blocks referenced by network policy egress rules
 	netPolSubnetIndex cidranger.Ranger
+	// Maps between services and network policies whose HPP service augment
+	// includes those services.
+	serviceNetPolIndex map[string]map[string]bool
+	netPolServiceIndex map[string]map[string]bool
 	// index of pods matched by erspan policies
 	erspanPolPods *index.PodSelectorIndex
 
@@ -460,7 +464,8 @@ type ServiceEndPointType interface {
 	GetnodesMetadata(key string, service *v1.Service, nodeMap map[string]*metadata.ServiceEndpoint)
 	SetServiceApicObject(aobj apicapi.ApicObject, service *v1.Service) bool
 	SetNpServiceAugmentForService(servicekey string, service *v1.Service, prs *portRemoteSubnet,
-		portAugments map[string]*portServiceAugment, subnetIndex cidranger.Ranger, logger *logrus.Entry)
+		portAugments map[string]*portServiceAugment, subnetIndex cidranger.Ranger,
+		serviceDependencies map[string]bool, logger *logrus.Entry)
 }
 
 type serviceEndpointSlice struct {
@@ -589,6 +594,8 @@ func NewController(config *ControllerConfig, env Environment, log *logrus.Logger
 		openStackFabricPathDnMap:    make(map[string]openstackOpflexOdevInfo),
 		hostFabricPathDnMap:         make(map[string]hostFabricInfo),
 		remoteIpCache:               make(map[string][]string),
+		serviceNetPolIndex:          make(map[string]map[string]bool),
+		netPolServiceIndex:          make(map[string]map[string]bool),
 		sharedAaepMonitor:           make(map[string]map[string]*AaepEpgAttachData),
 	}
 	if config.HppOptimization {
