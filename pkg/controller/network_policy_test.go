@@ -4981,7 +4981,7 @@ func TestBuildDualStackServiceAugment(t *testing.T) {
 						}
 						if mode.direct {
 							subj := &hppv1.HostprotSubj{}
-							cont.buildServiceAugment(nil, subj, ports, logger)
+							cont.buildServiceAugment(nil, subj, ports, make(map[string]bool), logger)
 							rules := canonicalizeHppRules(subj.HostprotRule, logger)
 							if assert.Len(t, rules, len(tt.want)) {
 								got := make(map[string]string)
@@ -5001,7 +5001,7 @@ func TestBuildDualStackServiceAugment(t *testing.T) {
 							}
 						} else {
 							subj := apicapi.NewHostprotSubj("uni/tn-test/pol-test", "egress")
-							cont.buildServiceAugment(subj, nil, ports, logger)
+							cont.buildServiceAugment(subj, nil, ports, make(map[string]bool), logger)
 							rules := subj["hostprotSubj"].Children
 							if assert.Len(t, rules, len(tt.want)) {
 								got := make(map[string]string)
@@ -5033,7 +5033,7 @@ func TestBuildServiceAugment(t *testing.T) {
 		localsubj := &hppv1.HostprotSubj{}
 		portRemoteSubs := make(map[string]*portRemoteSubnet)
 
-		cont.buildServiceAugment(subj, localsubj, portRemoteSubs, logger)
+		cont.buildServiceAugment(subj, localsubj, portRemoteSubs, make(map[string]bool), logger)
 
 		assert.Empty(t, subj)
 		assert.Empty(t, localsubj)
@@ -5073,7 +5073,7 @@ func TestBuildServiceAugment(t *testing.T) {
 			},
 		}
 
-		cont.buildServiceAugment(subj, localsubj, portRemoteSubs, logger)
+		cont.buildServiceAugment(subj, localsubj, portRemoteSubs, make(map[string]bool), logger)
 
 		expected := &hppv1.HostprotSubj{
 			HostprotRule: []hppv1.HostprotRule{
@@ -5132,7 +5132,7 @@ func TestBuildServiceAugment(t *testing.T) {
 			subnetMap: map[string]bool{"0.0.0.0/0": true},
 		}
 
-		cont.getServiceAugmentByPort(prs, portAugments, logger)
+		cont.getServiceAugmentByPort(prs, portAugments, nil, logger)
 
 		_, has9090 := portAugments[protoPortKey("tcp", "9090", "")]
 		assert.True(t, has9090, "service port 9090 (http) should be augmented")
@@ -5148,6 +5148,99 @@ func TestBuildServiceAugment(t *testing.T) {
 		delete(cont.targetPortIndex, "tcp-num-8080")
 		cont.indexMutex.Unlock()
 	})
+}
+
+func TestBuildServiceAugmentRecordsServiceDependencies(t *testing.T) {
+	start, end, port8080 := 8000, int32(9000), 8080
+	tests := []struct {
+		name        string
+		policyPort  v1net.NetworkPolicyPort
+		namedTarget bool
+	}{
+		{
+			name:       "port range",
+			policyPort: rangedPort(&tcp, &start, &end),
+		},
+		{
+			name:        "numeric policy port and named Service targetPort",
+			policyPort:  port(&tcp, &port8080),
+			namedTarget: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cont := testController()
+			cont.config.EnableHppDirect = true
+			ready := true
+			backend := podLabel("testns", "backend-1", map[string]string{"app": "lb-backend"})
+			backend.Status.PodIP = "10.1.1.2"
+			backend.Spec.Containers[0].Ports = []v1.ContainerPort{{
+				Name: "http", ContainerPort: 8080, Protocol: v1.ProtocolTCP,
+			}}
+			assert.NoError(t, cont.podIndexer.Add(backend))
+
+			np := netpol("testns", "np", &metav1.LabelSelector{}, nil,
+				[]v1net.NetworkPolicyEgressRule{egressRule(
+					[]v1net.NetworkPolicyPort{tt.policyPort}, nil)},
+				[]v1net.PolicyType{v1net.PolicyTypeEgress})
+			assert.NoError(t, cont.networkPolicyIndexer.Add(np))
+			cont.networkPolicyAdded(np)
+
+			svcPort := servicePort("traffic", v1.ProtocolTCP, 34421, 8080)
+			if tt.namedTarget {
+				svcPort = servicePortNamed("traffic", v1.ProtocolTCP, 34421, "http")
+			}
+			svc := npservice("testns", "lb-api", "10.96.0.10", []v1.ServicePort{svcPort})
+			svc.Spec.Type = v1.ServiceTypeLoadBalancer
+			svc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "10.3.0.6"}}
+			assert.NoError(t, cont.serviceIndexer.Add(svc))
+			cont.serviceAdded(svc)
+
+			slice := makeEpSlice("testns", "lb-api-1", []discovery.Endpoint{{
+				Addresses:  []string{"10.1.1.2"},
+				Conditions: discovery.EndpointConditions{Ready: &ready},
+				TargetRef:  &v1.ObjectReference{Kind: "Pod", Namespace: "testns", Name: "backend-1"},
+			}}, []discovery.EndpointPort{
+				endpointSlicePort(v1.ProtocolTCP, 8080, "traffic"),
+			}, "lb-api")
+			assert.NoError(t, cont.endpointSliceIndexer.Add(slice))
+			cont.endpointSliceAdded(slice)
+
+			prs := &portRemoteSubnet{
+				port:      &tt.policyPort,
+				subnetMap: map[string]bool{"0.0.0.0/0": true},
+			}
+			portRemoteSubs := map[string]*portRemoteSubnet{portKey(prs.port): prs}
+			dependencies := make(map[string]bool)
+			subject := &hppv1.HostprotSubj{}
+			cont.buildServiceAugment(nil, subject, portRemoteSubs, dependencies,
+				logrus.New().WithField("test", t.Name()))
+
+			assert.True(t, dependencies["testns/lb-api"], "service dependency was not recorded")
+			foundLBIP := false
+			for _, rule := range subject.HostprotRule {
+				for _, ip := range rule.HostprotServiceRemoteIps {
+					foundLBIP = foundLBIP || ip == "10.3.0.6"
+				}
+			}
+			assert.True(t, foundLBIP, "generated HPP augment omitted the Service LB IP")
+
+			cont.replaceNetPolServiceDependencies("testns/np", dependencies)
+			oldSvc := svc.DeepCopy()
+			oldSvc.Status.LoadBalancer.Ingress = nil
+			cont.serviceUpdated(svc, oldSvc)
+			assert.Equal(t, map[string]bool{"testns/np": true}, drainNetPolQueue(cont),
+				"LB IP change did not queue the HPP that uses this Service")
+
+			cont.networkPolicyDeleted(np)
+			assert.Empty(t, cont.serviceNetPolIndex)
+			assert.Empty(t, cont.netPolServiceIndex)
+			cont.serviceUpdated(svc, oldSvc)
+			assert.Empty(t, drainNetPolQueue(cont),
+				"deleted policy continued to be queued by its old Service dependency")
+		})
+	}
 }
 
 // TestEgressNamedPortPerIPScoping validates that egress rules for named
@@ -7493,7 +7586,7 @@ func TestBuildLocalServiceAugmentNamedPort(t *testing.T) {
 		},
 	}
 
-	cont.buildServiceAugment(nil, localsubj, portRemoteSubs, logger)
+	cont.buildServiceAugment(nil, localsubj, portRemoteSubs, make(map[string]bool), logger)
 
 	// Should produce a local rule for service ClusterIP:port
 	assert.GreaterOrEqual(t, len(localsubj.HostprotRule), 1,
@@ -7869,7 +7962,7 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 			subnetMap: map[string]bool{"0.0.0.0/0": true},
 		}
 		portAugments := make(map[string]*portServiceAugment)
-		cont.getServiceAugmentByPort(prs, portAugments, logger)
+		cont.getServiceAugmentByPort(prs, portAugments, nil, logger)
 
 		_, has8080 := portAugments[protoPortKey("tcp", "8080", "")]
 		assert.True(t, has8080, "port 8080 in range [8080,8082] should be augmented via iterate-by-range path")
@@ -7918,7 +8011,7 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 			subnetMap: map[string]bool{"0.0.0.0/0": true},
 		}
 		portAugments := make(map[string]*portServiceAugment)
-		cont.getServiceAugmentByPort(prs, portAugments, logger)
+		cont.getServiceAugmentByPort(prs, portAugments, nil, logger)
 
 		_, has8080 := portAugments[protoPortKey("tcp", "8080", "")]
 		assert.True(t, has8080, "port 8080 should be augmented via iterate-index range path")
@@ -7969,7 +8062,7 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 			subnetMap: map[string]bool{"0.0.0.0/0": true},
 		}
 		portAugments := make(map[string]*portServiceAugment)
-		cont.getServiceAugmentByPort(prs, portAugments, logger)
+		cont.getServiceAugmentByPort(prs, portAugments, nil, logger)
 
 		_, hasMulti := portAugments[protoPortKey("tcp", "8100", "")]
 		assert.True(t, hasMulti, "multi-resolution named port all-in-range should produce a service augment entry")
@@ -8016,7 +8109,7 @@ func TestGetServiceAugmentByPortNumeric(t *testing.T) {
 		subnetMap: map[string]bool{"0.0.0.0/0": true},
 	}
 	portAugments := make(map[string]*portServiceAugment)
-	cont.getServiceAugmentByPort(prs, portAugments, logger)
+	cont.getServiceAugmentByPort(prs, portAugments, nil, logger)
 
 	_, has7070 := portAugments[protoPortKey("tcp", "7070", "")]
 	assert.True(t, has7070, "numeric port 7070 should be augmented via single-port path")

@@ -1781,11 +1781,47 @@ func updateServiceAugmentForService(portAugments map[string]*portServiceAugment,
 	}
 }
 
+func (cont *AciController) replaceNetPolServiceDependencies(npkey string,
+	serviceDependencies map[string]bool) {
+	cont.indexMutex.Lock()
+	defer cont.indexMutex.Unlock()
+	if cont.serviceNetPolIndex == nil {
+		cont.serviceNetPolIndex = make(map[string]map[string]bool)
+	}
+	if cont.netPolServiceIndex == nil {
+		cont.netPolServiceIndex = make(map[string]map[string]bool)
+	}
+
+	for servicekey := range cont.netPolServiceIndex[npkey] {
+		delete(cont.serviceNetPolIndex[servicekey], npkey)
+		if len(cont.serviceNetPolIndex[servicekey]) == 0 {
+			delete(cont.serviceNetPolIndex, servicekey)
+		}
+	}
+	delete(cont.netPolServiceIndex, npkey)
+
+	if len(serviceDependencies) == 0 {
+		return
+	}
+	services := make(map[string]bool, len(serviceDependencies))
+	for servicekey := range serviceDependencies {
+		services[servicekey] = true
+		if cont.serviceNetPolIndex[servicekey] == nil {
+			cont.serviceNetPolIndex[servicekey] = make(map[string]bool)
+		}
+		cont.serviceNetPolIndex[servicekey][npkey] = true
+	}
+	cont.netPolServiceIndex[npkey] = services
+}
+
 // build service augment by matching peers against the endpoints ip
 // index
 func (cont *AciController) getServiceAugmentBySubnet(
 	prs *portRemoteSubnet, portAugments map[string]*portServiceAugment,
-	logger *logrus.Entry) {
+	serviceDependencies map[string]bool, logger *logrus.Entry) {
+	if serviceDependencies == nil {
+		serviceDependencies = make(map[string]bool)
+	}
 	matchedServices := make(map[string]bool)
 	subnetIndex := cidranger.NewPCTrieRanger()
 
@@ -1828,7 +1864,7 @@ func (cont *AciController) getServiceAugmentBySubnet(
 		}
 		service := serviceobj.(*v1.Service)
 		cont.serviceEndPoints.SetNpServiceAugmentForService(servicekey, service,
-			prs, portAugments, subnetIndex, logger)
+			prs, portAugments, subnetIndex, serviceDependencies, logger)
 	}
 }
 
@@ -1836,7 +1872,10 @@ func (cont *AciController) getServiceAugmentBySubnet(
 // services with a given target port.
 func (cont *AciController) getServiceAugmentByPort(
 	prs *portRemoteSubnet, portAugments map[string]*portServiceAugment,
-	logger *logrus.Entry) {
+	serviceDependencies map[string]bool, logger *logrus.Entry) {
+	if serviceDependencies == nil {
+		serviceDependencies = make(map[string]bool)
+	}
 	// nil port means it matches against all ports.  If we're here, it
 	// means this is a rule that matches all ports with all
 	// destinations, so there's no need to augment anything.
@@ -1966,6 +2005,7 @@ func (cont *AciController) getServiceAugmentByPort(
 
 				updateServiceAugmentForService(portAugments,
 					proto, port, service)
+				serviceDependencies[servicekey] = true
 
 				logger.WithFields(logrus.Fields{
 					"proto":   proto,
@@ -2015,14 +2055,18 @@ func (cont *AciController) getServiceAugmentByPort(
 // efficient matching when allowing egress to all.
 func (cont *AciController) buildServiceAugment(subj apicapi.ApicObject,
 	localsubj *hppv1.HostprotSubj,
-	portRemoteSubs map[string]*portRemoteSubnet, logger *logrus.Entry) {
+	portRemoteSubs map[string]*portRemoteSubnet, serviceDependencies map[string]bool,
+	logger *logrus.Entry) {
+	if serviceDependencies == nil {
+		serviceDependencies = make(map[string]bool)
+	}
 	portAugments := make(map[string]*portServiceAugment)
 	for _, prs := range portRemoteSubs {
 		// TODO ipv6
 		if prs.subnetMap["0.0.0.0/0"] {
-			cont.getServiceAugmentByPort(prs, portAugments, logger)
+			cont.getServiceAugmentByPort(prs, portAugments, serviceDependencies, logger)
 		} else {
-			cont.getServiceAugmentBySubnet(prs, portAugments, logger)
+			cont.getServiceAugmentBySubnet(prs, portAugments, serviceDependencies, logger)
 		}
 	}
 	for _, augment := range portAugments {
@@ -2324,6 +2368,7 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 	for _, t := range np.Spec.PolicyTypes {
 		ptypeset[t] = true
 	}
+	serviceDependencies := make(map[string]bool)
 
 	if !cont.config.EnableHppDirect {
 		var labelKey string
@@ -2381,7 +2426,8 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 				}
 			}
 
-			cont.buildServiceAugment(subjEgress, nil, portRemoteSubs, logger)
+			cont.buildServiceAugment(subjEgress, nil, portRemoteSubs,
+				serviceDependencies, logger)
 			hpp.AddChild(subjEgress)
 		}
 		if cont.config.HppOptimization {
@@ -2461,7 +2507,7 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 				}
 			}
 
-			cont.buildServiceAugment(nil, subjEgress, portRemoteSubs, logger)
+			cont.buildServiceAugment(nil, subjEgress, portRemoteSubs, serviceDependencies, logger)
 			subjEgress.HostprotRule = canonicalizeHppRules(subjEgress.HostprotRule, logger)
 			hpp.Spec.HostprotSubj = append(hpp.Spec.HostprotSubj, *subjEgress)
 		}
@@ -2469,6 +2515,7 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 		cont.addToHppDirCache(hppName, key, hpp, rics)
 		cont.queueHppUpdateByKey(hppName)
 	}
+	cont.replaceNetPolServiceDependencies(key, serviceDependencies)
 	return false
 }
 
@@ -2737,6 +2784,7 @@ func (cont *AciController) networkPolicyDeleted(obj interface{}) {
 			Error("Could not create network policy key: ", err)
 		return
 	}
+	cont.replaceNetPolServiceDependencies(npkey, nil)
 
 	cont.indexMutex.Lock()
 	subnets := getNetworkPolicyEgressIpBlocks(np)
@@ -2769,7 +2817,8 @@ func (cont *AciController) networkPolicyDeleted(obj interface{}) {
 
 func (seps *serviceEndpointSlice) SetNpServiceAugmentForService(servicekey string, service *v1.Service,
 	prs *portRemoteSubnet, portAugments map[string]*portServiceAugment,
-	subnetIndex cidranger.Ranger, logger *logrus.Entry) {
+	subnetIndex cidranger.Ranger, serviceDependencies map[string]bool,
+	logger *logrus.Entry) {
 	cont := seps.cont
 	npTargetPortsMap := cont.getPortNums(prs.port)
 
@@ -2862,6 +2911,7 @@ func (seps *serviceEndpointSlice) SetNpServiceAugmentForService(servicekey strin
 			cont.log.Debug("updateServiceAugmentForService: ", service)
 			updateServiceAugmentForService(portAugments,
 				proto, port, service)
+			serviceDependencies[servicekey] = true
 			logger.WithFields(logrus.Fields{
 				"proto":   proto,
 				"port":    port,

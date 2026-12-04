@@ -1681,3 +1681,84 @@ func TestServiceGraphiWithEps(t *testing.T) {
 
 	cont.stop()
 }
+
+func drainNetPolQueue(cont *testAciController) map[string]bool {
+	queued := make(map[string]bool)
+	for cont.netPolQueue.Len() > 0 {
+		item, _ := cont.netPolQueue.Get()
+		queued[item.(string)] = true
+		cont.netPolQueue.Done(item)
+		cont.netPolQueue.Forget(item)
+	}
+	return queued
+}
+
+// Service frontend IP changes (LoadBalancer status ingress, ClusterIP) must
+// requeue NetworkPolicies whose egress HPP augments include
+// the Service, without waiting for an unrelated EndpointSlice event.
+func TestServiceFrontendIpChangeQueuesNetPol(t *testing.T) {
+	cont := testController()
+	clusterIPSvc := service("testns", "lb-api", "")
+	clusterIPSvc.Spec.Type = v1.ServiceTypeClusterIP
+	clusterIPSvc.Spec.ClusterIP = "10.96.0.10"
+	lbSvc := clusterIPSvc.DeepCopy()
+	lbSvc.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "10.3.0.6"}}
+	annotated := lbSvc.DeepCopy()
+	annotated.Annotations["unrelated"] = "change"
+	clusterIPChanged := clusterIPSvc.DeepCopy()
+	clusterIPChanged.Spec.ClusterIP = "10.96.0.11"
+	typeChanged := clusterIPSvc.DeepCopy()
+	typeChanged.Spec.Type = v1.ServiceTypeLoadBalancer
+	portsChanged := clusterIPSvc.DeepCopy()
+	portsChanged.Spec.Ports = []v1.ServicePort{
+		servicePort("traffic", v1.ProtocolTCP, 34421, 8080),
+	}
+
+	cont.replaceNetPolServiceDependencies("testns/np", map[string]bool{
+		"testns/lb-api": true,
+	})
+	for _, tc := range []struct {
+		desc     string
+		old, new *v1.Service
+		want     map[string]bool
+	}{
+		{"LB ingress IP added", clusterIPSvc, lbSvc, map[string]bool{"testns/np": true}},
+		{"LB ingress IP removed", lbSvc, clusterIPSvc, map[string]bool{"testns/np": true}},
+		{"ClusterIP changed", clusterIPSvc, clusterIPChanged, map[string]bool{"testns/np": true}},
+		{"Service type changed", clusterIPSvc, typeChanged, map[string]bool{"testns/np": true}},
+		{"Service ports changed", clusterIPSvc, portsChanged, map[string]bool{"testns/np": true}},
+		{"unrelated update", lbSvc, annotated, map[string]bool{}},
+	} {
+		drainNetPolQueue(cont)
+		cont.serviceUpdated(tc.old, tc.new)
+		assert.Equal(t, tc.want, drainNetPolQueue(cont), tc.desc)
+	}
+}
+
+// LB IP allocation must not mutate the informer-cached Service,
+// otherwise the status update event carries identical old/new objects and
+// serviceUpdated cannot detect the new LB ingress IP.
+func TestHandleServiceUpdateDoesNotMutateCachedService(t *testing.T) {
+	cont := testController()
+	cont.config.ServiceIpPool = []ipam.IpRange{
+		{Start: net.ParseIP("10.3.0.2"), End: net.ParseIP("10.3.0.254")},
+	}
+	cont.AciController.initIpam()
+	cont.run()
+	defer cont.stop()
+
+	cont.fakeServiceSource.Add(service("testns", "lb-api", ""))
+	waitForSStatus(t, cont, []string{"10.3.0.2"}, "Success", "lb ip allocated")
+	assert.Equal(t, []v1.LoadBalancerIngress{{IP: "10.3.0.2"}},
+		cont.serviceUpdates[len(cont.serviceUpdates)-1].Status.LoadBalancer.Ingress)
+
+	// The fake updateServiceStatus does not write back, so the cache must
+	// still hold the original object.
+	obj, exists, err := cont.serviceIndexer.GetByKey("testns/lb-api")
+	assert.NoError(t, err)
+	if assert.True(t, exists) {
+		cached := obj.(*v1.Service)
+		assert.Empty(t, cached.Status.LoadBalancer.Ingress, "cached service mutated")
+		assert.Empty(t, cached.Status.Conditions, "cached service mutated")
+	}
+}
