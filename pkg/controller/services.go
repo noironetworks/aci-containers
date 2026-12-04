@@ -2133,6 +2133,11 @@ func (cont *AciController) handleServiceUpdate(service *v1.Service) bool {
 	if cont.isCNOEnabled() {
 		return false
 	}
+	// The service comes from the informer cache. Status (LB ingress,
+	// conditions) is modified below before UpdateStatus, so work on a copy;
+	// mutating the cached object would make the informer's old and new
+	// objects equal and hide the status change from serviceUpdated.
+	service = service.DeepCopy()
 	var requeue bool
 	isLoadBalancer := service.Spec.Type == v1.ServiceTypeLoadBalancer
 	if isLoadBalancer {
@@ -2264,6 +2269,7 @@ func (cont *AciController) serviceAdded(obj interface{}) {
 	cont.updateTargetPortIndex(true, servicekey, nil, ports)
 	cont.indexMutex.Unlock()
 
+	cont.queueServiceNetPolUpdates(service)
 	cont.queueServiceUpdateByKey(servicekey)
 }
 
@@ -2285,7 +2291,53 @@ func (cont *AciController) serviceUpdated(oldSvc, newSvc interface{}) {
 		cont.queuePortNetPolUpdates(newPorts)
 		cont.indexMutex.Unlock()
 	}
+	if !reflect.DeepEqual(oldservice.Spec.Ports, newservice.Spec.Ports) ||
+		oldservice.Spec.Type != newservice.Spec.Type ||
+		serviceFrontendIpsChanged(oldservice, newservice) {
+		cont.queueServiceNetPolUpdates(newservice)
+	}
 	cont.queueServiceUpdateByKey(servicekey)
+}
+
+func serviceLoadBalancerIps(service *v1.Service) []string {
+	var ips []string
+	for _, ig := range service.Status.LoadBalancer.Ingress {
+		if ig.IP != "" {
+			ips = append(ips, ig.IP)
+		}
+	}
+	return ips
+}
+
+// serviceFrontendIpsChanged reports whether the Service IPs that NetworkPolicy
+// egress service augments (HPP hostprotServiceRemoteIps) are built from changed.
+func serviceFrontendIpsChanged(oldservice, newservice *v1.Service) bool {
+	return oldservice.Spec.ClusterIP != newservice.Spec.ClusterIP ||
+		!reflect.DeepEqual(oldservice.Spec.ClusterIPs, newservice.Spec.ClusterIPs) ||
+		!reflect.DeepEqual(serviceLoadBalancerIps(oldservice), serviceLoadBalancerIps(newservice))
+}
+
+// queueServiceNetPolUpdates queues policies whose generated HPP includes this
+// service's IPs in its egress service augment.
+func (cont *AciController) queueServiceNetPolUpdates(service *v1.Service) {
+	servicekey, err := cache.MetaNamespaceKeyFunc(service)
+	if err != nil {
+		serviceLogger(cont.log, service).Error("Could not create service key: ", err)
+		return
+	}
+	cont.queueServiceNetPolUpdatesByKey(servicekey)
+}
+
+func (cont *AciController) queueServiceNetPolUpdatesByKey(servicekey string) {
+	cont.indexMutex.Lock()
+	npkeys := make([]string, 0, len(cont.serviceNetPolIndex[servicekey]))
+	for npkey := range cont.serviceNetPolIndex[servicekey] {
+		npkeys = append(npkeys, npkey)
+	}
+	cont.indexMutex.Unlock()
+	for _, npkey := range npkeys {
+		cont.queueNetPolUpdateByKey(npkey)
+	}
 }
 
 func (cont *AciController) serviceDeleted(obj interface{}) {
@@ -2316,6 +2368,7 @@ func (cont *AciController) serviceDeleted(obj interface{}) {
 	cont.updateTargetPortIndex(true, servicekey, ports, nil)
 	cont.queuePortNetPolUpdates(ports)
 	cont.indexMutex.Unlock()
+	cont.queueServiceNetPolUpdates(service)
 
 	deletedServiceKey := "DELETED_" + servicekey
 	cont.queueServiceUpdateByKey(deletedServiceKey)
@@ -2540,6 +2593,7 @@ func (cont *AciController) endpointSliceAdded(obj interface{}) {
 	cont.indexMutex.Unlock()
 
 	cont.queueEndpointSliceNetPolUpdates(endpointslice)
+	cont.queueServiceNetPolUpdatesByKey(servicekey)
 
 	cont.queueServiceUpdateByKey(servicekey)
 	cont.log.Info("EndPointSlice Object Added: ", servicekey)
@@ -2570,6 +2624,7 @@ func (cont *AciController) endpointSliceDeleted(obj interface{}) {
 	cont.queueIPNetPolUpdates(ips)
 	cont.indexMutex.Unlock()
 	cont.queueEndpointSliceNetPolUpdates(endpointslice)
+	cont.queueServiceNetPolUpdatesByKey(servicekey)
 	cont.queueServiceUpdateByKey(servicekey)
 }
 
@@ -2684,18 +2739,26 @@ func (cont *AciController) doendpointSliceUpdated(oldendpointslice *discovery.En
 	}
 	oldIps := cont.getEndpointSliceIps(oldendpointslice)
 	newIps := cont.getEndpointSliceIps(newendpointslice)
-	if !reflect.DeepEqual(oldIps, newIps) {
+	ipsChanged := !reflect.DeepEqual(oldIps, newIps)
+	portsChanged := !reflect.DeepEqual(oldendpointslice.Ports, newendpointslice.Ports)
+	if ipsChanged || portsChanged {
 		cont.indexMutex.Lock()
 		cont.resolveServiceNamedPortFromEpSlice(oldendpointslice, newendpointslice, servicekey)
-		cont.queueIPNetPolUpdates(oldIps)
-		cont.updateIpIndex(cont.endpointsIpIndex, oldIps, newIps, servicekey)
-		cont.queueIPNetPolUpdates(newIps)
+		if ipsChanged {
+			cont.queueIPNetPolUpdates(oldIps)
+			cont.updateIpIndex(cont.endpointsIpIndex, oldIps, newIps, servicekey)
+			cont.queueIPNetPolUpdates(newIps)
+		}
 		cont.indexMutex.Unlock()
 	}
 
 	if !reflect.DeepEqual(oldendpointslice.Endpoints, newendpointslice.Endpoints) {
 		cont.queueEndpointSliceNetPolUpdates(oldendpointslice)
 		cont.queueEndpointSliceNetPolUpdates(newendpointslice)
+	}
+	if ipsChanged || portsChanged ||
+		!reflect.DeepEqual(oldendpointslice.Endpoints, newendpointslice.Endpoints) {
+		cont.queueServiceNetPolUpdatesByKey(servicekey)
 	}
 	cont.log.Debug("EndPointSlice Object Update: ", servicekey)
 	cont.queueServiceUpdateByKey(servicekey)
