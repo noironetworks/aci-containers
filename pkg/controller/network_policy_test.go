@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -226,22 +227,6 @@ func addServices(cont *testAciController, augment *npTestAugment) {
 	for _, e := range augment.endpointslices {
 		cont.fakeEndpointSliceSource.Add(e)
 	}
-}
-
-// waitForPodIndexed polls the podIndexer until all specified pod keys are present.
-// Pod and EndpointSlice informers process events independently. Service augmentation
-// fixtures must wait for referenced Pods before publishing their EndpointSlices.
-func waitForPodIndexed(t *testing.T, cont *testAciController, podKeys ...string) {
-	t.Helper()
-	tu.WaitFor(t, "pod-indexed", 2000*time.Millisecond, func(last bool) (bool, error) {
-		for _, key := range podKeys {
-			_, exists, _ := cont.podIndexer.GetByKey(key)
-			if !exists {
-				return false, nil
-			}
-		}
-		return true, nil
-	})
 }
 
 func makeNp(ingress apicapi.ApicSlice,
@@ -1060,7 +1045,6 @@ func TestNetworkPolicy(t *testing.T) {
 		cont.run()
 		addPods(cont, false, ips, true)
 		addPods(cont, true, ips, true)
-		waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 		addServices(cont, npTests[ix].augment)
 		checkNp(t, &npTests[ix], "npfirst", cont)
 		cont.stop()
@@ -1956,7 +1940,6 @@ func TestNetworkPolicyHppOptimize(t *testing.T) {
 		cont.run()
 		addPods(cont, false, ips, true)
 		addPods(cont, true, ips, true)
-		waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 		addServices(cont, npTests[ix].augment)
 		checkNp(t, &npTests[ix], "npfirst", cont)
 		cont.stop()
@@ -3559,7 +3542,6 @@ func TestNetworkPolicyWithEndPointSlice(t *testing.T) {
 		cont.run()
 		addPods(cont, false, ips, true)
 		addPods(cont, true, ips, true)
-		waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 		addServices(cont, npTests[ix].augment)
 		checkNp(t, &npTests[ix], "npfirst", cont)
 		cont.stop()
@@ -3981,7 +3963,6 @@ func TestNetworkPolicyWithEndPointSliceHppOptimize(t *testing.T) {
 		cont.run()
 		addPods(cont, false, ips, true)
 		addPods(cont, true, ips, true)
-		waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 		addServices(cont, npTests[ix].augment)
 		checkNp(t, &npTests[ix], "npfirst", cont)
 		cont.stop()
@@ -4142,7 +4123,6 @@ func TestNetworkPolicyEgressNmPort(t *testing.T) {
 		cont.run()
 		addPodNmPort(cont, "testns", "pod1", map[string]string{"l1": "v1"}, ports, "1.1.1.1")
 		addPodNmPort(cont, "testns", "pod2", map[string]string{"l1": "v2"}, ports1, "2.2.2.2")
-		waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 		addServices(cont, npTests[ix].augment)
 		checkNp(t, &npTests[ix], "npfirst", cont)
 		cont.stop()
@@ -4295,7 +4275,6 @@ func TestNetworkPolicyEgressNmPortHppOptimize(t *testing.T) {
 		cont.run()
 		addPodHppOpt(cont, "testns", "pod1", map[string]string{"l1": "v1"}, ports, "1.1.1.1")
 		addPodHppOpt(cont, "testns", "pod2", map[string]string{"l1": "v2"}, ports1, "2.2.2.2")
-		waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 		addServices(cont, npTests[ix].augment)
 		checkNp(t, &npTests[ix], "npfirst", cont)
 		cont.stop()
@@ -4365,7 +4344,6 @@ func TestNetworkPolicyIngressNamedPortsUseDistinctHPPs(t *testing.T) {
 	cont.fakePodSource.Add(pod1)
 	cont.fakePodSource.Add(pod2)
 	cont.run()
-	waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 	cont.fakeNetworkPolicySource.Add(np1)
 	cont.fakeNetworkPolicySource.Add(np2)
 
@@ -4467,7 +4445,6 @@ func TestNetworkPolicyIngressNamedPortsUseDistinctHPPsDirect(t *testing.T) {
 	cont.fakePodSource.Add(pod1)
 	cont.fakePodSource.Add(pod2)
 	cont.run()
-	waitForPodIndexed(t, cont, "testns/pod1", "testns/pod2")
 	cont.fakeNetworkPolicySource.Add(np1)
 	cont.fakeNetworkPolicySource.Add(np2)
 
@@ -4896,11 +4873,14 @@ func TestUpdateServiceAugmentForServiceClusterIPs(t *testing.T) {
 					LoadBalancer: v1.LoadBalancerStatus{Ingress: tt.ingress},
 				},
 			}
-			augments := make(map[string]*portServiceAugment)
-			updateServiceAugmentForService(augments, "tcp", "8080", service)
+			frontends := servicePolicyFrontendIPs(service)
 			if tt.want == nil {
-				assert.Empty(t, augments)
-			} else if assert.Contains(t, augments, "tcp-8080") {
+				assert.Empty(t, frontends)
+				return
+			}
+			augments := make(map[string]*portServiceAugment)
+			updateServiceAugment(augments, "tcp", "8080", frontends)
+			if assert.Contains(t, augments, "tcp-8080") {
 				assert.Equal(t, tt.want, augments["tcp-8080"].ipMap)
 			}
 		})
@@ -4947,16 +4927,11 @@ func TestBuildDualStackServiceAugment(t *testing.T) {
 					service.Status.LoadBalancer.Ingress = tt.ingress
 				}
 				assert.NoError(t, cont.serviceIndexer.Add(service))
-				cont.targetPortIndex["tcp-num-8080"] = &portIndexEntry{
-					portMapping: targetPort{
-						proto:          v1.ProtocolTCP,
-						portServiceMap: map[int]map[string]bool{8080: {"testns/dual": true}},
-					},
-				}
+				cont.targetPortIndex["TCP-num-8080"] = targetSourcesByService{"testns/dual": targetPortFromService}
 				proto := v1.ProtocolTCP
 				portNum := intstr.FromInt(8080)
 				ports := map[string]*portRemoteSubnet{
-					"tcp-num-8080": {
+					"TCP-num-8080": {
 						port:      &v1net.NetworkPolicyPort{Protocol: &proto, Port: &portNum},
 						subnetMap: map[string]bool{"0.0.0.0/0": true},
 					},
@@ -4977,7 +4952,7 @@ func TestBuildDualStackServiceAugment(t *testing.T) {
 				for _, bySubnet := range []bool{false, true} {
 					t.Run(fmt.Sprintf("by-subnet-%t", bySubnet), func(t *testing.T) {
 						if bySubnet {
-							ports["tcp-num-8080"].subnetMap = map[string]bool{"10.1.1.2/32": true, "fd01::2/128": true}
+							ports["TCP-num-8080"].subnetMap = map[string]bool{"10.1.1.2/32": true, "fd01::2/128": true}
 						}
 						if mode.direct {
 							subj := &hppv1.HostprotSubj{}
@@ -5023,8 +4998,6 @@ func TestBuildDualStackServiceAugment(t *testing.T) {
 
 func TestBuildServiceAugment(t *testing.T) {
 	cont := getContWithEnabledLocalHpp()
-	cont.run()
-	defer cont.stop()
 
 	logger := logrus.New().WithField("test", "getContWithEnabledLocalHpp")
 
@@ -5059,19 +5032,13 @@ func TestBuildServiceAugment(t *testing.T) {
 				subnetMap: map[string]bool{
 					"0.0.0.0/0": true,
 				},
-				hasNamedTarget: false,
 			},
 		}
 
 		portkey := portKey(portRemoteSubs["port1"].port)
-		cont.targetPortIndex = make(map[string]*portIndexEntry)
+		cont.targetPortIndex = make(map[string]targetSourcesByService)
 
-		cont.targetPortIndex[portkey] = &portIndexEntry{
-			portMapping: targetPort{
-				proto:          "tcp",
-				portServiceMap: map[int]map[string]bool{8080: nil},
-			},
-		}
+		cont.targetPortIndex[portkey] = targetSourcesByService{}
 
 		cont.buildServiceAugment(subj, localsubj, portRemoteSubs, logger)
 
@@ -5087,9 +5054,8 @@ func TestBuildServiceAugment(t *testing.T) {
 		assert.Equal(t, expected, localsubj)
 	})
 
-	// Regression test: when the NP allows named port "http" and a
-	// service has two named target ports ("http"→9090, "http-alt"→8080),
-	// only the "http" service port (9090) should be augmented.
+	// Two frontends resolve to 8080 on different slices. Only the frontend
+	// whose backends declare the Pod port name "http" should be augmented.
 	t.Run("NamedPortServiceAugmentNoMismatch", func(t *testing.T) {
 		serviceKey := "testns/bleh-svc"
 		svc := npservice("testns", "bleh-svc", "10.96.0.100",
@@ -5097,29 +5063,22 @@ func TestBuildServiceAugment(t *testing.T) {
 				servicePortNamed("p9090", v1.ProtocolTCP, 9090, "http"),
 				servicePortNamed("p8080", v1.ProtocolTCP, 8080, "http-alt"),
 			})
-		cont.fakeServiceSource.Add(svc)
-		time.Sleep(500 * time.Millisecond)
+		assert.NoError(t, cont.serviceIndexer.Add(svc))
 
 		cont.indexMutex.Lock()
-		cont.namedPortServiceIndex[serviceKey] = &namedPortServiceIndexEntry{
-			"p9090": &namedPortServiceIndexPort{
-				targetPortName: "http",
-				resolvedPorts:  map[int]bool{9090: true},
-			},
-			"p8080": &namedPortServiceIndexPort{
-				targetPortName: "http-alt",
-				resolvedPorts:  map[int]bool{8080: true},
+		cont.namedPortServiceIndex[serviceKey] = namedPortServiceIndexEntry{
+			ports: map[portNameProtocol]*namedPortServiceIndexPort{
+				{"p9090", v1.ProtocolTCP}: {
+					resolvedPortBySlice:    map[string]int{"slice1": 8080},
+					sliceKeysByPodPortName: map[string]map[int]map[string]bool{"http": {8080: {"slice1": true}}},
+				},
+				{"p8080", v1.ProtocolTCP}: {
+					resolvedPortBySlice:    map[string]int{"slice2": 8080},
+					sliceKeysByPodPortName: map[string]map[int]map[string]bool{"http-alt": {8080: {"slice2": true}}},
+				},
 			},
 		}
-		// "tcp-name-http" tracks only the "http" named port (9090), not "http-alt" (8080).
-		// The service key is set so getServiceAugmentByPort picks it up for augmentation.
-		cont.targetPortIndex["tcp-name-http"] = &portIndexEntry{
-			portMapping: targetPort{
-				proto:          v1.ProtocolTCP,
-				portServiceMap: map[int]map[string]bool{9090: {serviceKey: true}},
-			},
-			networkPolicyKeys: map[string]bool{"testns/np1": true},
-		}
+		cont.targetPortIndex["TCP-name-http"] = targetSourcesByService{serviceKey: targetPortFromSlice}
 		cont.indexMutex.Unlock()
 
 		portAugments := make(map[string]*portServiceAugment)
@@ -5143,11 +5102,50 @@ func TestBuildServiceAugment(t *testing.T) {
 		// Clean up
 		cont.indexMutex.Lock()
 		delete(cont.namedPortServiceIndex, serviceKey)
-		delete(cont.targetPortIndex, "tcp-name-http")
-		delete(cont.targetPortIndex, "tcp-num-9090")
-		delete(cont.targetPortIndex, "tcp-num-8080")
+		delete(cont.targetPortIndex, "TCP-name-http")
+		delete(cont.targetPortIndex, "TCP-num-9090")
+		delete(cont.targetPortIndex, "TCP-num-8080")
 		cont.indexMutex.Unlock()
 	})
+}
+
+func TestDirectPodNamedPortCacheIncludesInitContainers(t *testing.T) {
+	cont := newIngressLifecycleController(t, "legacy")
+	pod := ingressLifecyclePod("testns", "router", "selected", 8080)
+	always := v1.ContainerRestartPolicyAlways
+	pod.Spec.InitContainers = []v1.Container{
+		{
+			Name: "setup", Ports: []v1.ContainerPort{{
+				Name: "setup-http", ContainerPort: 8081, Protocol: v1.ProtocolTCP,
+			}},
+		},
+		{
+			Name: "sidecar", RestartPolicy: &always, Ports: []v1.ContainerPort{{
+				Name: "sidecar-http", ContainerPort: 8082, Protocol: v1.ProtocolTCP,
+			}},
+		},
+	}
+	addIngressLifecyclePod(t, cont, pod)
+	key := "testns/router"
+	cont.updateCtrNmPortForPod(pod, key)
+
+	for name, number := range map[string]int{"http": 8080, "setup-http": 8081, "sidecar-http": 8082} {
+		assert.Equal(t, map[int][]string{number: {pod.Status.PodIP}},
+			cont.getNamedPortIPMap(name), "named port %s", name)
+	}
+
+	namedPort := intstr.FromString("setup-http")
+	np := netpol("testns", "named-egress", &metav1.LabelSelector{}, nil,
+		[]v1net.NetworkPolicyEgressRule{{Ports: []v1net.NetworkPolicyPort{{Port: &namedPort}}}},
+		[]v1net.PolicyType{v1net.PolicyTypeEgress})
+	addIngressLifecyclePolicy(t, cont, np)
+	renderIngressLifecycleQueue(t, cont, "testns/named-egress")
+
+	// The informer removes the Pod from its index before dispatching deletion.
+	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Delete(pod))
+	cont.deleteCtrNmPortForPod(pod, key)
+	assert.Empty(t, cont.ctrPortNameCache)
+	renderIngressLifecycleQueue(t, cont, "testns/named-egress")
 }
 
 // TestEgressNamedPortPerIPScoping validates that egress rules for named
@@ -5801,6 +5799,7 @@ func TestHandleNetPolUpdate(t *testing.T) {
 			Namespace: "test-namespace",
 		},
 		Spec: v1net.NetworkPolicySpec{
+			PolicyTypes: allPolicyTypes,
 			PodSelector: metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					"app": "test-app",
@@ -5942,6 +5941,7 @@ func TestNetworkPolicyEgressMultipleNamedPortsUniqueRuleNames(t *testing.T) {
 			servicePort("http", v1.ProtocolTCP, 9080, 80),
 			servicePort("https", v1.ProtocolTCP, 9443, 443),
 		})
+	service.Spec.Selector = map[string]string{"l1": "v1"}
 
 	epSlice := makeEpSlice("testns", "service1-slice",
 		[]discovery.Endpoint{
@@ -5953,14 +5953,6 @@ func TestNetworkPolicyEgressMultipleNamedPortsUniqueRuleNames(t *testing.T) {
 					Name:      "pod1",
 				},
 			},
-			{
-				Addresses: []string{"2.2.2.2"},
-				TargetRef: &v1.ObjectReference{
-					Kind:      "Pod",
-					Namespace: "testns",
-					Name:      "pod2",
-				},
-			},
 		},
 		[]discovery.EndpointPort{
 			endpointSlicePort(v1.ProtocolTCP, 80, "http"),
@@ -5969,10 +5961,9 @@ func TestNetworkPolicyEgressMultipleNamedPortsUniqueRuleNames(t *testing.T) {
 		"service1")
 
 	cont := initCont()
-	// Add two pods: one with http=80, another with http=8080
-	// This makes the "http" named port resolve to multiple target ports
+	// Both Pods exercise direct named-port rendering. Only pod1 backs the Service.
 	addPod(cont, "testns", "pod1", map[string]string{"l1": "v1"}, ports1, "1.1.1.1")
-	addPod(cont, "testns", "pod2", map[string]string{"l1": "v1"}, ports2, "2.2.2.2")
+	addPod(cont, "testns", "pod2", map[string]string{"l1": "v2"}, ports2, "2.2.2.2")
 	cont.fakeServiceSource.Add(service)
 	cont.fakeEndpointSliceSource.Add(epSlice)
 	cont.run()
@@ -6056,286 +6047,136 @@ func TestNetworkPolicyEgressMultipleNamedPortsUniqueRuleNames(t *testing.T) {
 	cont.stop()
 }
 
-// TestNamedPortServiceIndexBasic verifies `namedPortServiceIndex` behavior
-// for services with named target ports. It validates that:
-// 1. Adding a service with named ports populates `namedPortServiceIndex`.
-// 2. Deleting the service removes its entries from `namedPortServiceIndex`.
 func TestNamedPortServiceIndexBasic(t *testing.T) {
-	cont := testController()
-	cont.config.AciPolicyTenant = "test-tenant"
-	cont.config.NodeServiceIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.1.3")},
-	}
-	cont.config.PodIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.255.254")},
-	}
-	cont.AciController.initIpam()
-
-	// Create service with named target port
+	cont := newServicePolicyTestController(t, "legacy")
 	service := npservice("testns", "web-service", "10.0.0.1",
 		[]v1.ServicePort{
 			servicePortNamed("http", v1.ProtocolTCP, 80, "http"),
 		})
 	svcKey := "testns/web-service"
+	addServicePolicyTestService(t, cont, service)
+	assert.True(t, cont.namedTargetServices[svcKey])
+	assert.Empty(t, cont.namedPortServiceIndex, "only slices own resolved port facts")
 
-	// Add service
-	cont.processServiceTargetPorts(service, svcKey, false)
-
-	// Verify namedPortServiceIndex is populated
-	cont.indexMutex.Lock()
-	webSvcEntry := cont.namedPortServiceIndex[svcKey]
-	assert.NotNil(t, webSvcEntry, "Service should be in namedPortServiceIndex")
-	if webSvcEntry != nil {
-		httpPort := (*webSvcEntry)["http"]
-		assert.NotNil(t, httpPort, "http port should be indexed")
-		if httpPort != nil {
-			assert.Equal(t, "http", httpPort.targetPortName, "targetPortName should be http")
-			assert.NotNil(t, httpPort.resolvedPorts, "resolvedPorts map should exist")
-		}
-	}
-	cont.indexMutex.Unlock()
-
-	// Delete service
-	cont.processServiceTargetPorts(service, svcKey, true)
-
-	// Verify namedPortServiceIndex is cleaned up
-	cont.indexMutex.Lock()
-	_, exists := cont.namedPortServiceIndex[svcKey]
-	assert.False(t, exists, "Service should be removed from namedPortServiceIndex")
-	cont.indexMutex.Unlock()
+	assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Delete(service))
+	cont.serviceDeleted(service)
+	assert.Empty(t, cont.namedTargetServices)
 }
 
-// TestNamedPortMultipleServicesIndex tests multiple services with same named port
 func TestNamedPortMultipleServicesIndex(t *testing.T) {
-	cont := testController()
-	cont.config.AciPolicyTenant = "test-tenant"
-	cont.config.NodeServiceIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.1.3")},
-	}
-	cont.config.PodIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.255.254")},
-	}
-	cont.AciController.initIpam()
-
-	// Create two services with same named target port
-	service1 := npservice("testns", "web-service", "10.0.0.1",
-		[]v1.ServicePort{
-			servicePortNamed("http", v1.ProtocolTCP, 80, "http"),
-		})
-	service2 := npservice("testns", "api-service", "10.0.0.2",
-		[]v1.ServicePort{
-			servicePortNamed("http", v1.ProtocolTCP, 8080, "http"),
-		})
-
-	svcKey1 := "testns/web-service"
-	svcKey2 := "testns/api-service"
-
-	// Add both services
-	cont.processServiceTargetPorts(service1, svcKey1, false)
-	cont.processServiceTargetPorts(service2, svcKey2, false)
-
-	// Verify both are in namedPortServiceIndex
-	cont.indexMutex.Lock()
-	assert.NotNil(t, cont.namedPortServiceIndex[svcKey1], "web-service should be in namedPortServiceIndex")
-	assert.NotNil(t, cont.namedPortServiceIndex[svcKey2], "api-service should be in namedPortServiceIndex")
-	cont.indexMutex.Unlock()
-
-	// Add endpoint slices to resolve ports
-	epSlice1 := makeEpSlice("testns", "web-service-abc",
-		[]discovery.Endpoint{
-			{
-				Addresses: []string{"1.1.1.1"},
-				TargetRef: &v1.ObjectReference{Kind: "Pod", Namespace: "testns", Name: "pod1"},
-			},
-		},
-		[]discovery.EndpointPort{endpointSlicePort(v1.ProtocolTCP, 80, "http")},
-		"web-service")
-
-	epSlice2 := makeEpSlice("testns", "api-service-abc",
-		[]discovery.Endpoint{
-			{
-				Addresses: []string{"2.2.2.2"},
-				TargetRef: &v1.ObjectReference{Kind: "Pod", Namespace: "testns", Name: "pod2"},
-			},
-		},
-		[]discovery.EndpointPort{endpointSlicePort(v1.ProtocolTCP, 8080, "http")},
-		"api-service")
-
-	cont.resolveServiceNamedPortFromEpSlice(nil, epSlice1, svcKey1)
-	cont.resolveServiceNamedPortFromEpSlice(nil, epSlice2, svcKey2)
-
-	// Verify resolved ports
-	cont.indexMutex.Lock()
-	webEntry := cont.namedPortServiceIndex[svcKey1]
-	if webEntry != nil && (*webEntry)["http"] != nil {
-		assert.True(t, (*webEntry)["http"].resolvedPorts[80], "Port 80 should be resolved for web-service")
-	}
-	apiEntry := cont.namedPortServiceIndex[svcKey2]
-	if apiEntry != nil && (*apiEntry)["http"] != nil {
-		assert.True(t, (*apiEntry)["http"].resolvedPorts[8080], "Port 8080 should be resolved for api-service")
-	}
-	cont.indexMutex.Unlock()
-
-	// Delete one service
-	cont.processServiceTargetPorts(service2, svcKey2, true)
-
-	// Verify only deleted service is removed
-	cont.indexMutex.Lock()
-	_, exists := cont.namedPortServiceIndex[svcKey2]
-	assert.False(t, exists, "api-service should be removed")
-	assert.NotNil(t, cont.namedPortServiceIndex[svcKey1], "web-service should still exist")
-	cont.indexMutex.Unlock()
-
-	// Delete remaining service
-	cont.processServiceTargetPorts(service1, svcKey1, true)
-
-	cont.indexMutex.Lock()
-	assert.Equal(t, 0, len(cont.namedPortServiceIndex), "namedPortServiceIndex should be empty")
-	cont.indexMutex.Unlock()
-}
-
-// TestTargetPortIndexServiceReferenceTracking tests that targetPortIndex
-// correctly tracks service references
-func TestTargetPortIndexServiceReferenceTracking(t *testing.T) {
-	cont := testController()
-	cont.config.AciPolicyTenant = "test-tenant"
-	cont.config.NodeServiceIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.1.3")},
-	}
-	cont.config.PodIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.255.254")},
-	}
-	cont.AciController.initIpam()
-
-	svcKey1 := "testns/web-service"
-	svcKey2 := "testns/api-service"
-	portKey := "tcp-name-http"
-
-	// Add services and update targetPortIndex
+	cont := newServicePolicyTestController(t, "legacy")
 	service1 := npservice("testns", "web-service", "10.0.0.1",
 		[]v1.ServicePort{servicePortNamed("http", v1.ProtocolTCP, 80, "http")})
 	service2 := npservice("testns", "api-service", "10.0.0.2",
 		[]v1.ServicePort{servicePortNamed("http", v1.ProtocolTCP, 8080, "http")})
+	svcKey1, svcKey2 := "testns/web-service", "testns/api-service"
+	addServicePolicyTestService(t, cont, service1)
+	addServicePolicyTestService(t, cont, service2)
+	assert.True(t, cont.namedTargetServices[svcKey1])
+	assert.True(t, cont.namedTargetServices[svcKey2])
 
-	cont.processServiceTargetPorts(service1, svcKey1, false)
-	cont.processServiceTargetPorts(service2, svcKey2, false)
+	addServicePolicyTestPod(t, cont, "pod1", "1.1.1.1", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 80})
+	addServicePolicyTestPod(t, cont, "pod2", "2.2.2.2", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 8080})
+	epSlice1 := servicePolicyTestSlice("web-service-abc", "web-service", "http", "pod1", "1.1.1.1", v1.ProtocolTCP, 80)
+	epSlice2 := servicePolicyTestSlice("api-service-abc", "api-service", "http", "pod2", "2.2.2.2", v1.ProtocolTCP, 8080)
+	publishServicePolicyTestSlice(t, cont, epSlice1)
+	publishServicePolicyTestSlice(t, cont, epSlice2)
 
-	// Manually update targetPortIndex to track service references
-	cont.indexMutex.Lock()
-	ports := &portIndexEntry{
-		portMapping:       targetPort{portServiceMap: make(map[int]map[string]bool)},
-		networkPolicyKeys: make(map[string]bool),
-	}
-	ports.portMapping.portServiceMap[80] = map[string]bool{svcKey1: true}
-	ports.portMapping.portServiceMap[8080] = map[string]bool{svcKey2: true}
-	cont.targetPortIndex[portKey] = ports
-	cont.indexMutex.Unlock()
+	portKey := portNameProtocol{"http", v1.ProtocolTCP}
+	webEntry := cont.namedPortServiceIndex[svcKey1].ports[portKey]
+	apiEntry := cont.namedPortServiceIndex[svcKey2].ports[portKey]
+	assert.NotNil(ingressLifecycleFatalT{t}, webEntry)
+	assert.NotNil(ingressLifecycleFatalT{t}, apiEntry)
+	assert.Equal(t, map[string]int{"testns/web-service-abc": 80}, webEntry.resolvedPortBySlice)
+	assert.Equal(t, map[string]int{"testns/api-service-abc": 8080}, apiEntry.resolvedPortBySlice)
 
-	// Verify both services are tracked — collect all svc keys from portServiceMap.
-	allSvcKeys := func(e *portIndexEntry) map[string]bool {
-		result := make(map[string]bool)
-		for _, svcSet := range e.portMapping.portServiceMap {
-			for k, v := range svcSet {
-				if v {
-					result[k] = true
-				}
-			}
-		}
-		return result
-	}
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(epSlice2))
+	cont.endpointSliceDeleted(epSlice2)
+	assert.False(t, cont.reconcileEndpointSlicePolicy("testns/api-service-abc"))
+	assert.NotContains(t, cont.namedPortServiceIndex, svcKey2)
+	assert.Contains(t, cont.namedPortServiceIndex, svcKey1)
 
-	cont.indexMutex.Lock()
-	entry := cont.targetPortIndex[portKey]
-	assert.NotNil(t, entry, "targetPortIndex entry should exist")
-	if entry != nil {
-		svcKeys := allSvcKeys(entry)
-		assert.True(t, svcKeys[svcKey1], "web-service should be tracked")
-		assert.True(t, svcKeys[svcKey2], "api-service should be tracked")
-		assert.Equal(t, 2, len(svcKeys), "Should have 2 service references")
-	}
-	cont.indexMutex.Unlock()
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(epSlice1))
+	cont.endpointSliceDeleted(epSlice1)
+	assert.False(t, cont.reconcileEndpointSlicePolicy("testns/web-service-abc"))
+	assert.Empty(t, cont.namedPortServiceIndex)
+}
 
-	// Remove one service reference
-	cont.indexMutex.Lock()
-	cont.targetPortIndex[portKey].removeServiceKey(svcKey2)
-	cont.indexMutex.Unlock()
+func TestTargetPortIndexServiceReferenceTracking(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	svcKey1, svcKey2 := "testns/web-service", "testns/api-service"
+	portKey := "TCP-name-http"
+	service1 := npservice("testns", "web-service", "10.0.0.1", []v1.ServicePort{
+		servicePortNamed("http", v1.ProtocolTCP, 80, "http"),
+		servicePort("metrics", v1.ProtocolTCP, 81, 8080),
+	})
+	service2 := npservice("testns", "api-service", "10.0.0.2", []v1.ServicePort{
+		servicePortNamed("http", v1.ProtocolTCP, 8080, "http"),
+		servicePort("metrics", v1.ProtocolTCP, 8081, 8080),
+	})
+	addServicePolicyTestService(t, cont, service1)
+	addServicePolicyTestService(t, cont, service2)
+	numericKey := "TCP-num-8080"
+	assert.Equal(t, targetSourcesByService{svcKey1: targetPortFromService, svcKey2: targetPortFromService}, cont.targetPortIndex[numericKey])
 
-	// Verify reference is removed
-	cont.indexMutex.Lock()
-	entry = cont.targetPortIndex[portKey]
-	if entry != nil {
-		svcKeys := allSvcKeys(entry)
-		assert.False(t, svcKeys[svcKey2], "api-service should be removed")
-		assert.True(t, svcKeys[svcKey1], "web-service should still be tracked")
-		assert.Equal(t, 1, len(svcKeys), "Should have 1 service reference")
-	}
-	cont.indexMutex.Unlock()
+	addServicePolicyTestPod(t, cont, "pod1", "1.1.1.1", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 80})
+	addServicePolicyTestPod(t, cont, "pod2", "2.2.2.2", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 8080})
+	epSlice1 := servicePolicyTestSlice("web-service-abc", "web-service", "http", "pod1", "1.1.1.1", v1.ProtocolTCP, 80)
+	epSlice2 := servicePolicyTestSlice("api-service-abc", "api-service", "http", "pod2", "2.2.2.2", v1.ProtocolTCP, 8080)
+	publishServicePolicyTestSlice(t, cont, epSlice1)
+	publishServicePolicyTestSlice(t, cont, epSlice2)
+	assert.Equal(t, targetSourcesByService{svcKey1: targetPortFromSlice, svcKey2: targetPortFromSlice}, cont.targetPortIndex[portKey])
+
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(epSlice2))
+	cont.endpointSliceDeleted(epSlice2)
+	assert.False(t, cont.reconcileEndpointSlicePolicy("testns/api-service-abc"))
+	assert.Equal(t, targetSourcesByService{svcKey1: targetPortFromSlice}, cont.targetPortIndex[portKey])
+	assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Delete(service2))
+	cont.serviceDeleted(service2)
+	assert.Equal(t, targetSourcesByService{svcKey1: targetPortFromService}, cont.targetPortIndex[numericKey])
 }
 
 // TestTargetPortIndexCleanupOnLastReference tests that targetPortIndex
 // entry is properly cleaned up when all references are removed.
 func TestTargetPortIndexCleanupOnLastReference(t *testing.T) {
-	cont := testController()
-	cont.config.AciPolicyTenant = "test-tenant"
-	cont.config.NodeServiceIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.1.3")},
+	for _, order := range []string{"slice-first", "service-first"} {
+		t.Run(order, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, "legacy")
+			svcKey, sliceKey := "testns/web-service", "testns/web-service-abc"
+			portKey, numericKey := "TCP-name-http", "TCP-num-80"
+			service := npservice("testns", "web-service", "10.0.0.1", []v1.ServicePort{
+				servicePortNamed("http", v1.ProtocolTCP, 80, "http"),
+				servicePort("metrics", v1.ProtocolTCP, 81, 80),
+			})
+			addServicePolicyTestService(t, cont, service)
+			addServicePolicyTestPod(t, cont, "pod1", "1.1.1.1", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 80})
+			slice := servicePolicyTestSlice("web-service-abc", "web-service", "http", "pod1", "1.1.1.1", v1.ProtocolTCP, 80)
+			publishServicePolicyTestSlice(t, cont, slice)
+			assert.Equal(t, targetSourcesByService{svcKey: targetPortFromService | targetPortFromSlice}, cont.targetPortIndex[numericKey])
+
+			deleteService := func() {
+				assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Delete(service))
+				cont.serviceDeleted(service)
+			}
+			deleteSlice := func() {
+				assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(slice))
+				cont.endpointSliceDeleted(slice)
+				assert.False(t, cont.reconcileEndpointSlicePolicy(sliceKey))
+				assert.NotContains(t, cont.targetPortIndex, portKey)
+			}
+			if order == "slice-first" {
+				deleteSlice()
+				assert.Equal(t, targetSourcesByService{svcKey: targetPortFromService}, cont.targetPortIndex[numericKey])
+				deleteService()
+			} else {
+				deleteService()
+				assert.Equal(t, targetSourcesByService{svcKey: targetPortFromSlice}, cont.targetPortIndex[numericKey])
+				assert.Equal(t, targetSourcesByService{svcKey: targetPortFromSlice}, cont.targetPortIndex[portKey])
+				deleteSlice()
+			}
+			assert.NotContains(t, cont.targetPortIndex, numericKey)
+		})
 	}
-	cont.config.PodIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.255.254")},
-	}
-	cont.AciController.initIpam()
-
-	svcKey := "testns/web-service"
-	npKey := "testns/np1"
-	portKey := "tcp-name-http"
-
-	// Create targetPortIndex entry with service and netpol references
-	cont.indexMutex.Lock()
-	ports := &portIndexEntry{
-		portMapping:       targetPort{portServiceMap: make(map[int]map[string]bool)},
-		networkPolicyKeys: make(map[string]bool),
-	}
-	ports.portMapping.portServiceMap[80] = map[string]bool{svcKey: true}
-	ports.networkPolicyKeys[npKey] = true
-	cont.targetPortIndex[portKey] = ports
-	cont.indexMutex.Unlock()
-
-	// Verify entry exists with both references
-	cont.indexMutex.Lock()
-	entry := cont.targetPortIndex[portKey]
-	assert.NotNil(t, entry, "Entry should exist")
-	assert.True(t, entry.hasServiceKeys(), "Should have service references")
-	assert.Equal(t, 1, len(entry.networkPolicyKeys), "Should have 1 netpol reference")
-	cont.indexMutex.Unlock()
-
-	// Remove netpol reference
-	cont.indexMutex.Lock()
-	delete(cont.targetPortIndex[portKey].networkPolicyKeys, npKey)
-	cont.indexMutex.Unlock()
-
-	// Verify entry still exists (service reference remains)
-	cont.indexMutex.Lock()
-	entry = cont.targetPortIndex[portKey]
-	assert.NotNil(t, entry, "Entry should still exist")
-	assert.Equal(t, 0, len(entry.networkPolicyKeys), "Should have 0 netpol references")
-	assert.True(t, entry.hasServiceKeys(), "Should still have service references")
-	cont.indexMutex.Unlock()
-
-	// Remove service reference
-	cont.indexMutex.Lock()
-	cont.targetPortIndex[portKey].removeServiceKey(svcKey)
-	// When all references are gone, entry should be deleted
-	if !cont.targetPortIndex[portKey].hasServiceKeys() &&
-		len(cont.targetPortIndex[portKey].networkPolicyKeys) == 0 {
-		delete(cont.targetPortIndex, portKey)
-	}
-	cont.indexMutex.Unlock()
-
-	// Verify entry is removed
-	cont.indexMutex.Lock()
-	_, exists := cont.targetPortIndex[portKey]
-	assert.False(t, exists, "Entry should be removed when all references are gone")
-	cont.indexMutex.Unlock()
 }
 
 // TestNetworkPolicyEgressNamedPortWithPodSelector tests egress with named port
@@ -6466,245 +6307,472 @@ func TestNetworkPolicyEgressNamedPortWithPodSelector(t *testing.T) {
 	}
 }
 
-// TestNetworkPolicyNamedPortEndpointSliceLifecycle tests that EndpointSlice changes
-// properly trigger network policy updates when services use named target ports.
-// This verifies the integration between EndpointSlices, services with named ports,
-// and network policies.
-// TestNetworkPolicyNamedPortEndpointSliceLifecycle tests that EndpointSlice
-// changes correctly update the namedPortServiceIndex's resolvedPorts.
-// Uses direct function calls to processServiceTargetPorts and resolveServiceNamedPortFromEpSlice.
-func TestNetworkPolicyNamedPortEndpointSliceLifecycle(t *testing.T) {
-	cont := testController()
-	cont.config.AciPolicyTenant = "test-tenant"
-	cont.config.NodeServiceIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.1.3")},
-	}
-	cont.config.PodIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.255.254")},
-	}
-	cont.AciController.initIpam()
-
-	// Create service with named target port
-	service := npservice("testns", "service1", "9.0.0.42",
-		[]v1.ServicePort{
-			servicePortNamed("http", v1.ProtocolTCP, 8080, "http-port"),
-		})
-	svcKey := "testns/service1"
-
-	// Step 1: Call processServiceTargetPorts to populate namedPortServiceIndex
-	cont.processServiceTargetPorts(service, svcKey, false)
-
-	// Verify namedPortServiceIndex is populated with named port
-	cont.indexMutex.Lock()
-	svcEntry := cont.namedPortServiceIndex[svcKey]
-	assert.NotNil(t, svcEntry, "Service should be in namedPortServiceIndex")
-	if svcEntry != nil {
-		portEntry := (*svcEntry)["http"]
-		assert.NotNil(t, portEntry, "Named port 'http' should be indexed")
-		if portEntry != nil {
-			assert.Equal(t, "http-port", portEntry.targetPortName, "Target port name should be 'http-port'")
-			assert.NotNil(t, portEntry.resolvedPorts, "resolvedPorts should be initialized")
-			assert.Equal(t, 0, len(portEntry.resolvedPorts), "resolvedPorts should be empty before EndpointSlice")
+func servicePolicyTestFrontendPorts(t *testing.T, cont *testAciController, np *v1net.NetworkPolicy) []string {
+	t.Helper()
+	var result []string
+	if cont.config.EnableHppDirect {
+		hash, err := util.CreateCanonicalHashFromNetPol(np)
+		assert.NoError(ingressLifecycleFatalT{t}, err)
+		ref := cont.hppDirRef[strings.ReplaceAll(cont.aciNameForKey("np", hash), "_", "-")]
+		for _, subject := range ref.HppCr.Spec.HostprotSubj {
+			for _, rule := range subject.HostprotRule {
+				if strings.HasPrefix(rule.Name, "service_") {
+					for _, ip := range rule.HostprotServiceRemoteIps {
+						result = append(result, rule.Protocol+"/"+rule.FromPort+"/"+ip)
+					}
+				}
+			}
+		}
+	} else {
+		key := np.Namespace + "/" + np.Name
+		if cont.config.HppOptimization {
+			var err error
+			key, err = util.CreateHashFromNetPol(np)
+			assert.NoError(ingressLifecycleFatalT{t}, err)
+		}
+		for _, obj := range cont.apicConn.GetDesiredState(cont.aciNameForKey("np", key)) {
+			if obj["hostprotPol"] == nil {
+				continue
+			}
+			for _, subject := range obj["hostprotPol"].Children {
+				if subject["hostprotSubj"] == nil {
+					continue
+				}
+				for _, rule := range subject["hostprotSubj"].Children {
+					if rule["hostprotRule"] == nil {
+						continue
+					}
+					if !strings.HasPrefix(rule.GetAttrStr("name"), "service_") {
+						continue
+					}
+					for _, ip := range rule["hostprotRule"].Children {
+						if ip["hostprotRemoteIp"] != nil {
+							result = append(result, rule.GetAttrStr("protocol")+"/"+rule.GetAttrStr("fromPort")+"/"+ip.GetAttrStr("addr"))
+						}
+					}
+				}
+			}
 		}
 	}
-	cont.indexMutex.Unlock()
-
-	// Step 2: Add first EndpointSlice and call resolveServiceNamedPortFromEpSlice
-	epSlice1 := makeEpSlice("testns", "service1-slice1",
-		[]discovery.Endpoint{
-			{
-				Addresses: []string{"1.1.1.1"},
-				TargetRef: &v1.ObjectReference{
-					Kind:      "Pod",
-					Namespace: "testns",
-					Name:      "pod1",
-				},
-			},
-		},
-		[]discovery.EndpointPort{
-			endpointSlicePort(v1.ProtocolTCP, 80, "http"),
-		},
-		"service1")
-	cont.resolveServiceNamedPortFromEpSlice(nil, epSlice1, svcKey)
-
-	// Verify port 80 is now resolved
-	cont.indexMutex.Lock()
-	svcEntry = cont.namedPortServiceIndex[svcKey]
-	assert.NotNil(t, svcEntry, "Service should still be in namedPortServiceIndex")
-	if svcEntry != nil {
-		portEntry := (*svcEntry)["http"]
-		assert.NotNil(t, portEntry, "Named port 'http' should still be indexed")
-		if portEntry != nil {
-			assert.True(t, portEntry.resolvedPorts[80], "Port 80 should be resolved from EndpointSlice")
-		}
-	}
-	cont.indexMutex.Unlock()
-
-	// Step 3: Add second EndpointSlice with different port
-	epSlice2 := makeEpSlice("testns", "service1-slice2",
-		[]discovery.Endpoint{
-			{
-				Addresses: []string{"1.1.1.2"},
-				TargetRef: &v1.ObjectReference{
-					Kind:      "Pod",
-					Namespace: "testns",
-					Name:      "pod2",
-				},
-			},
-		},
-		[]discovery.EndpointPort{
-			endpointSlicePort(v1.ProtocolTCP, 8080, "http"),
-		},
-		"service1")
-	cont.resolveServiceNamedPortFromEpSlice(nil, epSlice2, svcKey)
-
-	// Verify both ports are resolved
-	cont.indexMutex.Lock()
-	svcEntry = cont.namedPortServiceIndex[svcKey]
-	if svcEntry != nil {
-		portEntry := (*svcEntry)["http"]
-		if portEntry != nil {
-			assert.True(t, portEntry.resolvedPorts[80], "Port 80 should still be resolved")
-			assert.True(t, portEntry.resolvedPorts[8080], "Port 8080 should be resolved from second EndpointSlice")
-		}
-	}
-	cont.indexMutex.Unlock()
-
-	// Step 4: Delete first EndpointSlice (old=true removes ports)
-	cont.resolveServiceNamedPortFromEpSlice(epSlice1, nil, svcKey)
-
-	// Verify port 80 is removed, 8080 remains
-	cont.indexMutex.Lock()
-	svcEntry = cont.namedPortServiceIndex[svcKey]
-	if svcEntry != nil {
-		portEntry := (*svcEntry)["http"]
-		if portEntry != nil {
-			assert.False(t, portEntry.resolvedPorts[80], "Port 80 should be removed after EndpointSlice deletion")
-			assert.True(t, portEntry.resolvedPorts[8080], "Port 8080 should still be resolved")
-		}
-	}
-	cont.indexMutex.Unlock()
-
-	// Step 5: Delete second EndpointSlice
-	cont.resolveServiceNamedPortFromEpSlice(epSlice2, nil, svcKey)
-
-	// Verify all ports are removed but entry still exists
-	cont.indexMutex.Lock()
-	svcEntry = cont.namedPortServiceIndex[svcKey]
-	assert.NotNil(t, svcEntry, "Service entry should still exist (defined by service spec)")
-	if svcEntry != nil {
-		portEntry := (*svcEntry)["http"]
-		assert.NotNil(t, portEntry, "Port entry should still exist")
-		if portEntry != nil {
-			assert.Equal(t, 0, len(portEntry.resolvedPorts), "All resolved ports should be removed")
-		}
-	}
-	cont.indexMutex.Unlock()
-
-	// Step 6: Delete service
-	cont.processServiceTargetPorts(service, svcKey, true)
-
-	// Verify service entry is removed
-	cont.indexMutex.Lock()
-	_, exists := cont.namedPortServiceIndex[svcKey]
-	assert.False(t, exists, "Service should be removed from namedPortServiceIndex")
-	cont.indexMutex.Unlock()
+	sort.Strings(result)
+	return result
 }
 
-// TestNetworkPolicyNamedPortServiceLifecycle tests that service updates
-// (add, modify, delete) correctly update the namedPortServiceIndex.
-// Uses direct function calls to processServiceTargetPorts.
+func TestNetworkPolicySubnetIndexRetainsCIDR(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		removed string
+		kept    string
+		ip      string
+	}{
+		{"narrower prefix", "10.1.0.0/24", "10.1.0.10/32", "10.1.0.10"},
+		{"equivalent spelling", "2001:db8:0:0::/64", "2001:db8::/64", "2001:db8::10"},
+		{"padded prefix length", "192.0.2.0/024", "192.0.2.0/24", "192.0.2.42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, "legacy")
+			np := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+				To: []v1net.NetworkPolicyPeer{
+					{IPBlock: &v1net.IPBlock{CIDR: tc.removed}},
+					{IPBlock: &v1net.IPBlock{CIDR: tc.kept}},
+				},
+			}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, np)
+
+			updated := np.DeepCopy()
+			updated.Spec.Egress[0].To = updated.Spec.Egress[0].To[1:]
+			assert.NoError(t, cont.networkPolicyIndexer.Update(updated))
+			cont.networkPolicyChanged(np, updated)
+
+			entries, err := cont.netPolSubnetIndex.ContainingNetworks(net.ParseIP(tc.ip))
+			assert.NoError(t, err)
+			if assert.Len(t, entries, 1) {
+				entry := entries[0].(*ipIndexEntry)
+				assert.Equal(t, *parseCIDR(tc.kept), entry.Network())
+				assert.True(t, entry.keys["testns/policy"])
+			}
+
+			assert.NoError(t, cont.networkPolicyIndexer.Delete(updated))
+			cont.networkPolicyDeleted(updated)
+			assert.Zero(t, cont.netPolSubnetIndex.Len())
+		})
+	}
+}
+
+func TestNetworkPolicyNamedPortEndpointSliceLifecycle(t *testing.T) {
+	for _, mode := range []string{"legacy", "optimized", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, mode)
+			svcKey := "testns/service1"
+			service := npservice("testns", "service1", "9.0.0.42",
+				[]v1.ServicePort{servicePortNamed("http", v1.ProtocolTCP, 8080, "http-port")})
+			addServicePolicyTestService(t, cont, service)
+			number := intstr.FromInt(80)
+			protocol := v1.ProtocolTCP
+			np := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &number}}}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, np)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np))
+			addServicePolicyTestPod(t, cont, "pod1", "1.1.1.1", v1.ContainerPort{Name: "http-port", Protocol: v1.ProtocolTCP, ContainerPort: 80})
+			slice := servicePolicyTestSlice("service1-slice1", "service1", "http", "pod1", "1.1.1.1", v1.ProtocolTCP, 80)
+			publishServicePolicyTestSlice(t, cont, slice)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/8080/9.0.0.42"}, servicePolicyTestFrontendPorts(t, cont, np))
+			updated := slice.DeepCopy()
+			updated.Ports[0] = endpointSlicePort(v1.ProtocolTCP, 8080, "http")
+			assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Update(updated))
+			cont.endpointSliceUpdated(slice, updated)
+			assert.False(t, cont.reconcileEndpointSlicePolicy("testns/service1-slice1"))
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np), "port-only changes must withdraw the old frontend permit")
+			addServicePolicyTestPod(t, cont, "pod2", "1.1.1.2", v1.ContainerPort{Name: "http-port", Protocol: v1.ProtocolTCP, ContainerPort: 80})
+			second := servicePolicyTestSlice("service1-slice2", "service1", "http", "pod2", "1.1.1.2", v1.ProtocolTCP, 80)
+			publishServicePolicyTestSlice(t, cont, second)
+			portEntry := cont.namedPortServiceIndex[svcKey].ports[portNameProtocol{"http", v1.ProtocolTCP}]
+			assert.NotNil(ingressLifecycleFatalT{t}, portEntry)
+			assert.Equal(t, map[string]int{"testns/service1-slice1": 8080, "testns/service1-slice2": 80}, portEntry.resolvedPortBySlice)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np), "one disallowed slice blocks the whole Service port")
+			assert.Empty(t, cont.serviceAugmentConsumers(map[string]bool{svcKey: true}), "first authorization cannot depend on an existing emitted edge")
+			assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(updated))
+			cont.endpointSliceDeleted(updated)
+			assert.False(t, cont.reconcileEndpointSlicePolicy("testns/service1-slice1"))
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/8080/9.0.0.42"}, servicePolicyTestFrontendPorts(t, cont, np), "deleting the blocker must grant the previously unauthorized Service")
+
+			assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(second))
+			cont.endpointSliceDeleted(second)
+			assert.False(t, cont.reconcileEndpointSlicePolicy("testns/service1-slice2"))
+			assert.NotContains(t, cont.namedPortServiceIndex, svcKey)
+			assert.True(t, cont.namedTargetServices[svcKey])
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np))
+		})
+	}
+}
+
+type servicePolicyTestIndexer struct {
+	cache.Indexer
+	afterRead func()
+}
+
+func (index *servicePolicyTestIndexer) GetByKey(key string) (interface{}, bool, error) {
+	obj, exists, err := index.Indexer.GetByKey(key)
+	if afterRead := index.afterRead; afterRead != nil {
+		index.afterRead = nil
+		afterRead()
+	}
+	return obj, exists, err
+}
+
 func TestNetworkPolicyNamedPortServiceLifecycle(t *testing.T) {
-	cont := testController()
-	cont.config.AciPolicyTenant = "test-tenant"
-	cont.config.NodeServiceIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.1.3")},
-	}
-	cont.config.PodIpPool = []ipam.IpRange{
-		{Start: net.ParseIP("10.1.1.2"), End: net.ParseIP("10.1.255.254")},
-	}
-	cont.AciController.initIpam()
+	for _, mode := range []string{"legacy", "optimized", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, mode)
+			svcKey := "testns/service1"
+			number, protocol := intstr.FromInt(80), v1.ProtocolTCP
+			np := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+				Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &number}},
+				To:    []v1net.NetworkPolicyPeer{{IPBlock: &v1net.IPBlock{CIDR: "1.1.1.1/32"}}},
+			}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, np)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np))
 
-	svcKey := "testns/service1"
+			backend := addServicePolicyTestPod(t, cont, "pod1", "1.1.1.1", v1.ContainerPort{Name: "http-port", Protocol: v1.ProtocolTCP, ContainerPort: 80})
+			slice := servicePolicyTestSlice("service1-slice1", "service1", "http", "pod1", "1.1.1.1", v1.ProtocolTCP, 80)
+			slice.Endpoints[0].TargetRef.UID = backend.UID
+			publishServicePolicyTestSlice(t, cont, slice)
+			assert.Equal(ingressLifecycleFatalT{t}, 1, cont.endpointSlicePolicyQueue.Len())
+			sliceKey, closed := cont.endpointSlicePolicyQueue.Get()
+			assert.False(t, closed)
+			cont.endpointSlicePolicyQueue.Done(sliceKey)
+			assert.Equal(ingressLifecycleFatalT{t}, 1, cont.netPolQueue.Len(), "the slice must notify an existing policy before the Service arrives")
+			key, shutdown := cont.netPolQueue.Get()
+			assert.False(t, shutdown)
+			assert.Equal(t, "testns/policy", key)
+			assert.False(t, cont.handleNetPolUpdate(np), "Service arrival will requeue this policy")
+			cont.netPolQueue.Done(key)
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np))
+			service := npservice("testns", "service1", "9.0.0.42",
+				[]v1.ServicePort{servicePortNamed("http", v1.ProtocolTCP, 8080, "http-port")})
+			addServicePolicyTestService(t, cont, service)
+			assert.Equal(ingressLifecycleFatalT{t}, 1, cont.netPolQueue.Len(), "Service arrival must notify the first consumer")
+			key, shutdown = cont.netPolQueue.Get()
+			assert.False(t, shutdown)
+			assert.Empty(t, cont.serviceAugmentConsumers(map[string]bool{svcKey: true}))
 
-	// Step 1: Add service with named target port
-	service := npservice("testns", "service1", "9.0.0.42",
-		[]v1.ServicePort{
-			servicePortNamed("http", v1.ProtocolTCP, 8080, "http-port"),
+			// The Service cache can change during the guarded frontend read.
+			updated := service.DeepCopy()
+			updated.Spec.Ports[0].Port = 8081
+			serviceIndexer := cont.serviceIndexer
+			cont.serviceIndexer = &servicePolicyTestIndexer{
+				Indexer: serviceIndexer,
+				afterRead: func() {
+					if cont.serviceAugmentMutex.TryLock() {
+						cont.serviceAugmentMutex.Unlock()
+						t.Error("policy read the Service outside the augmentation lock")
+					}
+					assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(updated))
+				},
+			}
+			assert.False(t, cont.handleNetPolUpdate(np))
+			assert.Equal(t, []string{"tcp/8080/9.0.0.42"}, servicePolicyTestFrontendPorts(t, cont, np))
+
+			// Direct consumer lookup takes hppMutex after the shared augmentation
+			// lock. Stall that lookup to observe the callback holding the lock.
+			if mode == "direct" {
+				cont.hppMutex.Lock()
+				callbackDone := make(chan struct{})
+				go func() {
+					defer close(callbackDone)
+					cont.serviceUpdated(service, updated)
+				}()
+				tu.WaitFor(t, "frontend callback holds the augmentation lock", time.Second, func(bool) (bool, error) {
+					if cont.serviceAugmentMutex.TryLock() {
+						cont.serviceAugmentMutex.Unlock()
+						return false, nil
+					}
+					return true, nil
+				})
+				cont.hppMutex.Unlock()
+				select {
+				case <-callbackDone:
+				case <-time.After(time.Second):
+					t.Fatal("frontend callback did not finish after releasing the consumer lookup")
+				}
+			} else {
+				cont.serviceUpdated(service, updated)
+			}
+			assert.Zero(t, cont.endpointSlicePolicyQueue.Len())
+			// The callback must mark the in-flight policy key dirty.
+			cont.netPolQueue.Done(key)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/8081/9.0.0.42"}, servicePolicyTestFrontendPorts(t, cont, np))
+
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Delete(updated))
+			cont.serviceDeleted(updated)
+			assert.NotContains(t, cont.namedTargetServices, svcKey)
+			assert.Contains(t, cont.namedPortServiceIndex, svcKey, "the slice still owns its contribution")
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np))
 		})
-	cont.processServiceTargetPorts(service, svcKey, false)
-
-	// Verify namedPortServiceIndex is populated
-	cont.indexMutex.Lock()
-	namedEntry, exists := cont.namedPortServiceIndex[svcKey]
-	assert.True(t, exists, "Service should be in namedPortServiceIndex")
-	if exists {
-		portEntry, portExists := (*namedEntry)["http"]
-		assert.True(t, portExists, "Port 'http' should be in namedPortServiceIndex")
-		if portExists {
-			assert.Equal(t, "http-port", portEntry.targetPortName, "Target port name should be 'http-port'")
-		}
 	}
-	cont.indexMutex.Unlock()
+}
 
-	// Step 2: Update service to change target port name
-	// First remove old entry, then add new one (simulating service update)
-	cont.processServiceTargetPorts(service, svcKey, true)
-	serviceUpdated := npservice("testns", "service1", "9.0.0.42",
-		[]v1.ServicePort{
-			servicePortNamed("http", v1.ProtocolTCP, 8080, "new-http-port"),
+func TestNetworkPolicyServicePortUpdateCompletesSliceMatch(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		portName string
+		protocol v1.Protocol
+	}{
+		{name: "name", portName: "old-name", protocol: v1.ProtocolTCP},
+		{name: "protocol", portName: "public", protocol: v1.ProtocolUDP},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, "legacy")
+			service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+				servicePortNamed(test.portName, test.protocol, 18080, "http"),
+			})
+			addServicePolicyTestService(t, cont, service)
+			addServicePolicyTestPod(t, cont, "backend", "10.1.0.10", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 8080})
+			publishServicePolicyTestSlice(t, cont, servicePolicyTestSlice("web-1", "web", "public", "backend", "10.1.0.10", v1.ProtocolTCP, 8080))
+			podPortName, protocol := intstr.FromString("http"), v1.ProtocolTCP
+			np := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+				Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &podPortName}},
+			}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, np)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np))
+			assert.Empty(t, cont.serviceAugmentConsumers(map[string]bool{"testns/web": true}))
+
+			updated := service.DeepCopy()
+			updated.Spec.Ports[0].Name = "public"
+			updated.Spec.Ports[0].Protocol = v1.ProtocolTCP
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(updated))
+			cont.serviceUpdated(service, updated)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, np))
 		})
-	cont.processServiceTargetPorts(serviceUpdated, svcKey, false)
-
-	// Verify namedPortServiceIndex is updated
-	cont.indexMutex.Lock()
-	namedEntryAfter, existsAfter := cont.namedPortServiceIndex[svcKey]
-	assert.True(t, existsAfter, "Service should still be in namedPortServiceIndex")
-	if existsAfter {
-		portEntryAfter, portExistsAfter := (*namedEntryAfter)["http"]
-		assert.True(t, portExistsAfter, "Port 'http' should still be in namedPortServiceIndex")
-		if portExistsAfter {
-			assert.Equal(t, "new-http-port", portEntryAfter.targetPortName, "Target port name should be updated to 'new-http-port'")
-		}
 	}
-	cont.indexMutex.Unlock()
+}
 
-	// Step 3: Add multiple ports to service
-	cont.processServiceTargetPorts(serviceUpdated, svcKey, true)
-	serviceMultiPort := npservice("testns", "service1", "9.0.0.42",
-		[]v1.ServicePort{
-			servicePortNamed("http", v1.ProtocolTCP, 8080, "new-http-port"),
-			servicePortNamed("https", v1.ProtocolTCP, 8443, "https-port"),
+func TestNetworkPolicyServiceFrontendNotifications(t *testing.T) {
+	for _, mode := range []string{"legacy", "optimized", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, mode)
+			service := npservice("testns", "web", "", []v1.ServicePort{
+				servicePort("public", v1.ProtocolTCP, 18080, 8080),
+				servicePort("metrics", v1.ProtocolTCP, 19090, 9090),
+			})
+			service.Spec.Type = v1.ServiceTypeExternalName
+			service.Spec.ExternalName = "web.example.com"
+			addServicePolicyTestService(t, cont, service)
+			number := 8080
+			np := netpol("testns", "policy", &metav1.LabelSelector{}, nil,
+				[]v1net.NetworkPolicyEgressRule{egressRule([]v1net.NetworkPolicyPort{port(&tcp, &number)}, nil)},
+				[]v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, np)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Empty(t, cont.serviceAugmentConsumers(map[string]bool{"testns/web": true}))
+
+			withIP := service.DeepCopy()
+			withIP.Spec.Type = v1.ServiceTypeLoadBalancer
+			withIP.Spec.ExternalName = ""
+			withIP.Spec.ClusterIP = "10.96.0.1"
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(withIP))
+			cont.serviceUpdated(service, withIP)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, np), "the first frontend must discover the policy with no existing dependency")
+
+			dnsPort := 53
+			unrelated := netpol("testns", "dns", &metav1.LabelSelector{}, nil,
+				[]v1net.NetworkPolicyEgressRule{egressRule([]v1net.NetworkPolicyPort{port(&udp, &dnsPort)}, nil)},
+				[]v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, unrelated)
+			renderIngressLifecycleQueue(t, cont, "testns/dns")
+
+			withVIP := withIP.DeepCopy()
+			withVIP.Status.LoadBalancer.Ingress = []v1.LoadBalancerIngress{{IP: "192.0.2.10"}}
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(withVIP))
+			cont.serviceUpdated(withIP, withVIP)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/18080/10.96.0.1", "tcp/18080/192.0.2.10"}, servicePolicyTestFrontendPorts(t, cont, np))
+
+			newPort := withVIP.DeepCopy()
+			newPort.Spec.Ports[0].Port = 18081
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(newPort))
+			cont.serviceUpdated(withVIP, newPort)
+			renderIngressLifecycleQueue(t, cont, "testns/policy")
+			assert.Equal(t, []string{"tcp/18081/10.96.0.1", "tcp/18081/192.0.2.10"}, servicePolicyTestFrontendPorts(t, cont, np))
+
+			reordered := newPort.DeepCopy()
+			reordered.Spec.Ports[0], reordered.Spec.Ports[1] = reordered.Spec.Ports[1], reordered.Spec.Ports[0]
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(reordered))
+			cont.serviceUpdated(newPort, reordered)
+			renderIngressLifecycleQueue(t, cont)
+			assert.Zero(t, cont.endpointSlicePolicyQueue.Len())
 		})
-	cont.processServiceTargetPorts(serviceMultiPort, svcKey, false)
-
-	// Verify both ports are indexed
-	cont.indexMutex.Lock()
-	namedEntryMulti := cont.namedPortServiceIndex[svcKey]
-	assert.NotNil(t, namedEntryMulti, "Service should be in namedPortServiceIndex")
-	if namedEntryMulti != nil {
-		assert.Equal(t, 2, len(*namedEntryMulti), "Should have 2 named ports")
-		httpEntry := (*namedEntryMulti)["http"]
-		httpsEntry := (*namedEntryMulti)["https"]
-		assert.NotNil(t, httpEntry, "http port should exist")
-		assert.NotNil(t, httpsEntry, "https port should exist")
-		if httpEntry != nil {
-			assert.Equal(t, "new-http-port", httpEntry.targetPortName)
-		}
-		if httpsEntry != nil {
-			assert.Equal(t, "https-port", httpsEntry.targetPortName)
-		}
 	}
-	cont.indexMutex.Unlock()
+}
 
-	// Step 4: Delete service
-	cont.processServiceTargetPorts(serviceMultiPort, svcKey, true)
+func TestNetworkPolicyFirstFrontendAfterServiceRelist(t *testing.T) {
+	for _, mode := range []string{"legacy", "optimized", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, mode)
+			headless := npservice("testns", "web", v1.ClusterIPNone, []v1.ServicePort{
+				servicePort("http", v1.ProtocolTCP, 18080, 8080),
+			})
+			headless.UID = "web-original"
+			headless.Spec.Type = v1.ServiceTypeClusterIP
+			headless.Spec.ClusterIPs = []string{v1.ClusterIPNone}
+			addServicePolicyTestService(t, cont, headless)
+			pod := addServicePolicyTestPod(t, cont, "backend", "10.1.0.10")
+			slice := servicePolicyTestSlice("web-1", "web", "http", "backend", "10.1.0.10", v1.ProtocolTCP, 8080)
+			slice.Endpoints[0].TargetRef.UID = pod.UID
+			publishServicePolicyTestSlice(t, cont, slice)
 
-	// Verify namedPortServiceIndex entry is removed
-	cont.indexMutex.Lock()
-	_, existsAfterDelete := cont.namedPortServiceIndex[svcKey]
-	assert.False(t, existsAfterDelete, "Service should be removed from namedPortServiceIndex after deletion")
-	cont.indexMutex.Unlock()
+			number := 8080
+			byPort := netpol("testns", "by-port", &metav1.LabelSelector{}, nil,
+				[]v1net.NetworkPolicyEgressRule{egressRule([]v1net.NetworkPolicyPort{port(&tcp, &number)}, nil)},
+				[]v1net.PolicyType{v1net.PolicyTypeEgress})
+			byPort.UID = "by-port-original"
+			bySubnet := byPort.DeepCopy()
+			bySubnet.Name, bySubnet.UID = "by-subnet", "by-subnet-original"
+			bySubnet.Spec.Egress[0].To = []v1net.NetworkPolicyPeer{{IPBlock: &v1net.IPBlock{CIDR: "10.1.0.10/32"}}}
+			addIngressLifecyclePolicy(t, cont, byPort)
+			addIngressLifecyclePolicy(t, cont, bySubnet)
+			renderIngressLifecycleQueue(t, cont, "testns/by-port", "testns/by-subnet")
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, byPort))
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, bySubnet))
+			assert.Empty(t, cont.serviceAugmentConsumers(map[string]bool{"testns/web": true}))
+
+			// A relist can skip the intermediate ExternalName update while
+			// the reconciled EndpointSlice still supplies the backend.
+			observed := headless.DeepCopy()
+			observed.Spec.ClusterIP = "10.96.0.1"
+			observed.Spec.ClusterIPs = []string{observed.Spec.ClusterIP}
+			assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(observed))
+			cont.serviceUpdated(headless, observed)
+			renderIngressLifecycleQueue(t, cont, "testns/by-port", "testns/by-subnet")
+			assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, byPort))
+			assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, bySubnet))
+		})
+	}
+}
+
+func TestNetworkPolicyServiceDeclarationNotifications(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+		servicePort("public", v1.ProtocolTCP, 18080, 8080),
+		servicePort("metrics", v1.ProtocolTCP, 19090, 9090),
+		servicePort("shared-target", v1.ProtocolTCP, 28080, 8080),
+	})
+	addServicePolicyTestPod(t, cont, "backend", "10.1.0.10")
+	publishServicePolicyTestSlice(t, cont, servicePolicyTestSlice("web-1", "web", "public", "backend", "10.1.0.10", v1.ProtocolTCP, 8080))
+
+	for _, policy := range []struct {
+		name     string
+		protocol string
+		number   int
+		peers    []v1net.NetworkPolicyPeer
+	}{
+		{name: "public", protocol: tcp, number: 8080},
+		{name: "old-target", protocol: tcp, number: 9090},
+		{name: "new-target", protocol: tcp, number: 9091},
+		{name: "dns", protocol: udp, number: 53},
+		{name: "peer", protocol: tcp, number: 9091, peers: []v1net.NetworkPolicyPeer{{IPBlock: &v1net.IPBlock{CIDR: "10.1.0.0/24"}}}},
+	} {
+		np := netpol("testns", policy.name, &metav1.LabelSelector{}, nil,
+			[]v1net.NetworkPolicyEgressRule{egressRule([]v1net.NetworkPolicyPort{port(&policy.protocol, &policy.number)}, policy.peers)},
+			[]v1net.PolicyType{v1net.PolicyTypeEgress})
+		addIngressLifecyclePolicy(t, cont, np)
+	}
+	// The Service add must discover the policy after its first render misses
+	// the Service cache and completes without a retry.
+	for cont.netPolQueue.Len() > 0 {
+		key, _ := cont.netPolQueue.Get()
+		if key == "testns/public" {
+			np, exists, err := cont.networkPolicyIndexer.GetByKey("testns/public")
+			assert.NoError(ingressLifecycleFatalT{t}, err)
+			assert.True(ingressLifecycleFatalT{t}, exists)
+			assert.False(t, cont.handleNetPolUpdate(np.(*v1net.NetworkPolicy)))
+			assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, np.(*v1net.NetworkPolicy)))
+		}
+		cont.netPolQueue.Done(key)
+	}
+	addServicePolicyTestService(t, cont, service)
+	renderIngressLifecycleQueue(t, cont, "testns/public", "testns/old-target", "testns/new-target", "testns/peer", "testns/dns")
+
+	updated := service.DeepCopy()
+	updated.Spec.Ports[1].TargetPort = intstr.FromInt(9091)
+	assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(updated))
+	cont.serviceUpdated(service, updated)
+	renderIngressLifecycleQueue(t, cont, "testns/public", "testns/old-target", "testns/new-target", "testns/dns")
+	assert.Equal(t, map[string]bool{"testns/public": true, "testns/new-target": true},
+		cont.serviceAugmentConsumers(map[string]bool{"testns/web": true}))
+
+	removed := updated.DeepCopy()
+	removed.Spec.Ports = removed.Spec.Ports[:1]
+	assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(removed))
+	cont.serviceUpdated(updated, removed)
+	renderIngressLifecycleQueue(t, cont, "testns/public", "testns/new-target")
+	assert.NotContains(t, cont.targetPortIndex["TCP-num-9091"], "testns/web")
+	assert.Equal(t, targetPortFromService|targetPortFromSlice, cont.targetPortIndex["TCP-num-8080"]["testns/web"],
+		"the remaining port still declares the shared numeric target")
+
+	assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Delete(removed))
+	cont.serviceDeleted(removed)
+	assert.Equal(ingressLifecycleFatalT{t}, 1, cont.netPolQueue.Len())
+	key, _ := cont.netPolQueue.Get()
+	assert.Equal(t, "testns/public", key)
+	np, exists, err := cont.networkPolicyIndexer.GetByKey("testns/public")
+	assert.NoError(ingressLifecycleFatalT{t}, err)
+	assert.True(ingressLifecycleFatalT{t}, exists)
+	assert.False(t, cont.handleNetPolUpdate(np.(*v1net.NetworkPolicy)), "a slice left after Service deletion must not keep port-only policies retrying")
+	cont.netPolQueue.Done(key)
+	assert.Empty(t, cont.serviceAugmentConsumers(map[string]bool{"testns/web": true}))
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-num-8080"]["testns/web"])
 }
 
 // TestNetworkPolicyNamedPortMultipleEndpoints validates network policy behavior when
@@ -6786,7 +6854,7 @@ func TestNetworkPolicyNamedPortMultipleEndpoints(t *testing.T) {
 							},
 						},
 						[]discovery.EndpointPort{
-							endpointSlicePort(v1.ProtocolTCP, 80, "http"),
+							endpointSlicePort(v1.ProtocolTCP, 80, "web"),
 						},
 						"service1"),
 				},
@@ -7436,8 +7504,6 @@ func TestBuildLocalNetPolSubjRulesIngressNamedPort(t *testing.T) {
 // with named ports in HppDirect mode.
 func TestBuildLocalServiceAugmentNamedPort(t *testing.T) {
 	cont := getContWithEnabledLocalHpp()
-	cont.run()
-	defer cont.stop()
 
 	logger := cont.log.WithField("test", "local-svc-augment-named-port")
 
@@ -7446,50 +7512,34 @@ func TestBuildLocalServiceAugmentNamedPort(t *testing.T) {
 		[]v1.ServicePort{
 			servicePortNamed("http", v1.ProtocolTCP, 8080, "http"),
 		})
-	cont.fakeServiceSource.Add(service)
-
-	// Wait for service to be indexed
-	tu.WaitFor(t, "service-index", 500*time.Millisecond,
-		func(last bool) (bool, error) {
-			obj, _, err := cont.serviceIndexer.GetByKey("testns/service1")
-			if err != nil || obj == nil {
-				return false, nil
-			}
-			return true, nil
-		})
+	assert.NoError(t, cont.serviceIndexer.Add(service))
 
 	svcKey := "testns/service1"
 
-	// Populate targetPortIndex with named port entry that references the service.
-	// portServiceMap must have a non-nil service key set; nil sets are skipped by
-	// getServiceAugmentByPort.
+	// Populate targetPortIndex with a named port entry that references the service.
 	cont.indexMutex.Lock()
-	cont.targetPortIndex["tcp-name-http"] = &portIndexEntry{
-		portMapping: targetPort{
-			proto:          "tcp",
-			portServiceMap: map[int]map[string]bool{80: {svcKey: true}},
-		},
-		networkPolicyKeys: make(map[string]bool),
-	}
-	// Set up namedPortServiceIndex
+	cont.targetPortIndex["TCP-name-http"] = targetSourcesByService{svcKey: targetPortFromSlice}
 	httpEntry := &namedPortServiceIndexPort{
-		targetPortName: "http",
-		resolvedPorts:  map[int]bool{80: true},
+		resolvedPortBySlice:    map[string]int{"slice1": 80},
+		sliceKeysByPodPortName: map[string]map[int]map[string]bool{"http": {80: {"slice1": true}}},
 	}
-	svcEntry := &namedPortServiceIndexEntry{"http": httpEntry}
+	svcEntry := namedPortServiceIndexEntry{
+		ports: map[portNameProtocol]*namedPortServiceIndexPort{
+			{"http", v1.ProtocolTCP}: httpEntry,
+		},
+	}
 	cont.namedPortServiceIndex[svcKey] = svcEntry
 	cont.indexMutex.Unlock()
 
 	// Build service augment with named port
 	localsubj := &hppv1.HostprotSubj{}
 	portRemoteSubs := map[string]*portRemoteSubnet{
-		"tcp-name-http": {
+		"TCP-name-http": {
 			port: &v1net.NetworkPolicyPort{
 				Protocol: func() *v1.Protocol { a := v1.ProtocolTCP; return &a }(),
 				Port:     &intstr.IntOrString{Type: intstr.String, StrVal: "http"},
 			},
-			subnetMap:      map[string]bool{"0.0.0.0/0": true},
-			hasNamedTarget: true,
+			subnetMap: map[string]bool{"0.0.0.0/0": true},
 		},
 	}
 
@@ -7819,10 +7869,8 @@ func TestGetIngressNamedPortNums(t *testing.T) {
 	})
 }
 
-// TestGetServiceAugmentByPortRange exercises the port-range paths of
-// getServiceAugmentByPort that were previously uncovered.
-// The function has an early-exit when `cont.targetPortIndex[portkey]` is nil,
-// so the start port must exist in the index for the range code to execute.
+// TestGetServiceAugmentByPortRange exercises both range lookup paths and
+// the fallback for a named target that resolves to several numbers.
 func TestGetServiceAugmentByPortRange(t *testing.T) {
 	logger := logrus.New().WithField("test", "TestGetServiceAugmentByPortRange")
 	proto := v1.ProtocolTCP
@@ -7830,32 +7878,24 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 	// Sub-test: rangeSize < len(targetPortIndex) → iterate port numbers one by one
 	t.Run("RangeSmall_iteratesPortNumbers", func(t *testing.T) {
 		cont := getContWithEnabledLocalHpp()
-		cont.run()
-		defer cont.stop()
 
 		serviceKey := "testns/svc-range-small"
 		svc := npservice("testns", "svc-range-small", "10.96.1.10",
 			[]v1.ServicePort{
 				servicePort("p8080", v1.ProtocolTCP, 8080, 8080),
 			})
-		cont.fakeServiceSource.Add(svc)
-		time.Sleep(500 * time.Millisecond)
+		assert.NoError(t, cont.serviceIndexer.Add(svc))
 
-		// Range [8080, 8082] → rangeSize = 3.
-		// We set 5 entries in the index so rangeSize (3) < len(index) (5).
+		// The range starts at 8079, which has no index entry.
+		// Its 4 ports are fewer than the 5 entries in the index.
 		cont.indexMutex.Lock()
 		for _, p := range []int{8080, 9000, 9001, 9002, 9003} {
-			key := fmt.Sprintf("tcp-num-%d", p)
-			svcKeys := map[string]bool{}
+			key := fmt.Sprintf("TCP-num-%d", p)
+			svcKeys := targetSourcesByService{}
 			if p == 8080 {
-				svcKeys = map[string]bool{serviceKey: true}
+				svcKeys[serviceKey] = targetPortFromService
 			}
-			cont.targetPortIndex[key] = &portIndexEntry{
-				portMapping: targetPort{
-					proto:          v1.ProtocolTCP,
-					portServiceMap: map[int]map[string]bool{p: svcKeys},
-				},
-			}
+			cont.targetPortIndex[key] = svcKeys
 		}
 		cont.indexMutex.Unlock()
 
@@ -7863,7 +7903,7 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 		prs := &portRemoteSubnet{
 			port: &v1net.NetworkPolicyPort{
 				Protocol: &proto,
-				Port:     &intstr.IntOrString{Type: intstr.Int, IntVal: 8080},
+				Port:     &intstr.IntOrString{Type: intstr.Int, IntVal: 8079},
 				EndPort:  &endPort,
 			},
 			subnetMap: map[string]bool{"0.0.0.0/0": true},
@@ -7872,11 +7912,11 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 		cont.getServiceAugmentByPort(prs, portAugments, logger)
 
 		_, has8080 := portAugments[protoPortKey("tcp", "8080", "")]
-		assert.True(t, has8080, "port 8080 in range [8080,8082] should be augmented via iterate-by-range path")
+		assert.True(t, has8080, "port 8080 should match a range whose start has no index entry")
 
 		cont.indexMutex.Lock()
 		for _, p := range []int{8080, 9000, 9001, 9002, 9003} {
-			delete(cont.targetPortIndex, fmt.Sprintf("tcp-num-%d", p))
+			delete(cont.targetPortIndex, fmt.Sprintf("TCP-num-%d", p))
 		}
 		cont.indexMutex.Unlock()
 	})
@@ -7884,27 +7924,19 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 	// Sub-test: rangeSize >= len(targetPortIndex) → iterate index entries
 	t.Run("RangeLarge_iteratesIndex", func(t *testing.T) {
 		cont := getContWithEnabledLocalHpp()
-		cont.run()
-		defer cont.stop()
 
 		serviceKey := "testns/svc-range-large"
 		svc := npservice("testns", "svc-range-large", "10.96.1.11",
 			[]v1.ServicePort{
 				servicePort("p8080", v1.ProtocolTCP, 8080, 8080),
 			})
-		cont.fakeServiceSource.Add(svc)
-		time.Sleep(500 * time.Millisecond)
+		assert.NoError(t, cont.serviceIndexer.Add(svc))
 
 		// Range [8080, 8090] → rangeSize = 11.
 		// Only one entry in index → rangeSize (11) >= len(1) → iterate index.
 		cont.indexMutex.Lock()
-		cont.targetPortIndex = map[string]*portIndexEntry{
-			"tcp-num-8080": {
-				portMapping: targetPort{
-					proto:          v1.ProtocolTCP,
-					portServiceMap: map[int]map[string]bool{8080: {serviceKey: true}},
-				},
-			},
+		cont.targetPortIndex = map[string]targetSourcesByService{
+			"TCP-num-8080": {serviceKey: targetPortFromService},
 		}
 		cont.indexMutex.Unlock()
 
@@ -7924,39 +7956,31 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 		assert.True(t, has8080, "port 8080 should be augmented via iterate-index range path")
 
 		cont.indexMutex.Lock()
-		delete(cont.targetPortIndex, "tcp-num-8080")
+		delete(cont.targetPortIndex, "TCP-num-8080")
 		cont.indexMutex.Unlock()
 	})
 
 	// Sub-test: namedPortServiceIndex multi-resolution, all resolved ports in range
 	t.Run("RangeWithNamedPortMultiResolution_allInRange", func(t *testing.T) {
 		cont := getContWithEnabledLocalHpp()
-		cont.run()
-		defer cont.stop()
 
 		serviceKey := "testns/svc-named-multi"
 		svc := npservice("testns", "svc-named-multi", "10.96.1.12",
 			[]v1.ServicePort{
 				servicePortNamed("p-svc", v1.ProtocolTCP, 8100, "multi"),
 			})
-		cont.fakeServiceSource.Add(svc)
-		time.Sleep(500 * time.Millisecond)
+		assert.NoError(t, cont.serviceIndexer.Add(svc))
 
-		// Range [8100, 8201]; start port entry must exist to pass nil check.
-		// Named port "multi" resolves to two numeric ports (8100 and 8200) — both in range.
+		// Both backend numbers are in range. Neither has a scalar index entry.
 		cont.indexMutex.Lock()
-		cont.targetPortIndex["tcp-num-8100"] = &portIndexEntry{
-			portMapping: targetPort{
-				proto:          v1.ProtocolTCP,
-				portServiceMap: map[int]map[string]bool{8100: {}},
+		cont.namedPortServiceIndex[serviceKey] = namedPortServiceIndexEntry{
+			ports: map[portNameProtocol]*namedPortServiceIndexPort{
+				{"p-svc", v1.ProtocolTCP}: {
+					resolvedPortBySlice: map[string]int{"slice1": 8100, "slice2": 8200},
+				},
 			},
 		}
-		cont.namedPortServiceIndex[serviceKey] = &namedPortServiceIndexEntry{
-			"p-svc": &namedPortServiceIndexPort{
-				targetPortName: "multi",
-				resolvedPorts:  map[int]bool{8100: true, 8200: true},
-			},
-		}
+		cont.namedTargetServices[serviceKey] = true
 		cont.indexMutex.Unlock()
 
 		endPort := int32(8201)
@@ -7976,7 +8000,7 @@ func TestGetServiceAugmentByPortRange(t *testing.T) {
 
 		cont.indexMutex.Lock()
 		delete(cont.namedPortServiceIndex, serviceKey)
-		delete(cont.targetPortIndex, "tcp-num-8100")
+		delete(cont.namedTargetServices, serviceKey)
 		cont.indexMutex.Unlock()
 	})
 }
@@ -7988,24 +8012,16 @@ func TestGetServiceAugmentByPortNumeric(t *testing.T) {
 	proto := v1.ProtocolTCP
 
 	cont := getContWithEnabledLocalHpp()
-	cont.run()
-	defer cont.stop()
 
 	serviceKey := "testns/svc-num"
 	svc := npservice("testns", "svc-num", "10.96.2.1",
 		[]v1.ServicePort{
 			servicePort("p7070", v1.ProtocolTCP, 7070, 7070),
 		})
-	cont.fakeServiceSource.Add(svc)
-	time.Sleep(500 * time.Millisecond)
+	assert.NoError(t, cont.serviceIndexer.Add(svc))
 
 	cont.indexMutex.Lock()
-	cont.targetPortIndex["tcp-num-7070"] = &portIndexEntry{
-		portMapping: targetPort{
-			proto:          v1.ProtocolTCP,
-			portServiceMap: map[int]map[string]bool{7070: {serviceKey: true}},
-		},
-	}
+	cont.targetPortIndex["TCP-num-7070"] = targetSourcesByService{serviceKey: targetPortFromService}
 	cont.indexMutex.Unlock()
 
 	prs := &portRemoteSubnet{
@@ -8022,8 +8038,126 @@ func TestGetServiceAugmentByPortNumeric(t *testing.T) {
 	assert.True(t, has7070, "numeric port 7070 should be augmented via single-port path")
 
 	cont.indexMutex.Lock()
-	delete(cont.targetPortIndex, "tcp-num-7070")
+	delete(cont.targetPortIndex, "TCP-num-7070")
 	cont.indexMutex.Unlock()
+}
+
+func TestServiceAugmentRequiresMatchingSlicePortName(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		subnet string
+	}{
+		{"by port", "0.0.0.0/0"},
+		{"by subnet", "10.1.0.10/32"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, "direct")
+			service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+				servicePortNamed("public", v1.ProtocolTCP, 80, "http"),
+			})
+			addServicePolicyTestService(t, cont, service)
+			addServicePolicyTestPod(t, cont, "backend", "10.1.0.10", v1.ContainerPort{Name: "http", Protocol: v1.ProtocolTCP, ContainerPort: 8080})
+			slice := servicePolicyTestSlice("web-1", "web", "", "backend", "10.1.0.10", v1.ProtocolTCP, 8080)
+			publishServicePolicyTestSlice(t, cont, slice)
+
+			protocol, number := v1.ProtocolTCP, intstr.FromInt(8080)
+			port := &v1net.NetworkPolicyPort{Protocol: &protocol, Port: &number}
+			peers := map[string]*portRemoteSubnet{
+				portKey(port): {port: port, subnetMap: map[string]bool{tt.subnet: true}},
+			}
+			logger := cont.log.WithField("test", t.Name())
+			subject := &hppv1.HostprotSubj{}
+			_, retry := cont.buildServiceAugment(nil, subject, peers, logger)
+			assert.False(t, retry)
+			assert.Empty(t, subject.HostprotRule, "an unnamed slice port must not authorize a named Service port")
+
+			updated := slice.DeepCopy()
+			updated.Ports[0] = endpointSlicePort(v1.ProtocolTCP, 8080, "public")
+			assert.NoError(t, cont.endpointSliceIndexer.Update(updated))
+			cont.endpointSliceUpdated(slice, updated)
+			assert.False(t, cont.reconcileEndpointSlicePolicy("testns/web-1"))
+			subject = &hppv1.HostprotSubj{}
+			_, retry = cont.buildServiceAugment(nil, subject, peers, logger)
+			assert.False(t, retry)
+			if assert.Len(t, subject.HostprotRule, 1) {
+				assert.Equal(t, "80", subject.HostprotRule[0].FromPort)
+				assert.Equal(t, []string{"10.96.0.1"}, subject.HostprotRule[0].HostprotServiceRemoteIps)
+			}
+		})
+	}
+}
+
+func TestServiceAugmentBySubnetChecksEachPort(t *testing.T) {
+	cont := newServicePolicyTestController(t, "direct")
+	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+		servicePort("public", v1.ProtocolTCP, 80, 8080),
+		servicePort("admin", v1.ProtocolTCP, 81, 8080),
+	})
+	addServicePolicyTestService(t, cont, service)
+	addServicePolicyTestPod(t, cont, "first", "10.1.0.10")
+	addServicePolicyTestPod(t, cont, "second", "10.1.0.20")
+	shared := servicePolicyTestSlice("web-1", "web", "public", "first", "10.1.0.10", v1.ProtocolTCP, 8080)
+	shared.Ports = append(shared.Ports, endpointSlicePort(v1.ProtocolTCP, 8080, "admin"))
+	publishServicePolicyTestSlice(t, cont, shared)
+	other := servicePolicyTestSlice("other-1", "other", "admin", "second", "10.1.0.20", v1.ProtocolTCP, 8080)
+	publishServicePolicyTestSlice(t, cont, other)
+
+	protocol, number := v1.ProtocolTCP, intstr.FromInt(8080)
+	prs := &portRemoteSubnet{
+		port:      &v1net.NetworkPolicyPort{Protocol: &protocol, Port: &number},
+		subnetMap: map[string]bool{"10.1.0.10/32": true},
+	}
+	logger := cont.log.WithField("test", t.Name())
+	augments := make(map[string]*portServiceAugment)
+	_, retry := cont.getServiceAugmentBySubnet(prs, augments, logger)
+	assert.False(t, retry)
+	assert.Len(t, augments, 2)
+	assert.Contains(t, augments, "tcp-80")
+	assert.Contains(t, augments, "tcp-81")
+
+	relabeled := other.DeepCopy()
+	relabeled.Labels[discovery.LabelServiceName] = "web"
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Update(relabeled))
+	cont.endpointSliceUpdated(other, relabeled)
+	assert.False(t, cont.reconcileEndpointSlicePolicy("testns/other-1"))
+	clear(augments)
+	_, retry = cont.getServiceAugmentBySubnet(prs, augments, logger)
+	assert.False(t, retry)
+	assert.Len(t, augments, 1)
+	assert.Contains(t, augments, "tcp-80")
+}
+
+func TestServiceAugmentBySubnetRetriesUnpublishedSlice(t *testing.T) {
+	cont := newServicePolicyTestController(t, "direct")
+	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+		servicePortNamed("public", v1.ProtocolTCP, 80, "http"),
+	})
+	addServicePolicyTestService(t, cont, service)
+	addServicePolicyTestPod(t, cont, "first", "10.1.0.10", v1.ContainerPort{Name: "http", ContainerPort: 8080})
+	addServicePolicyTestPod(t, cont, "second", "10.1.0.20", v1.ContainerPort{Name: "http", ContainerPort: 9090})
+	publishServicePolicyTestSlice(t, cont, servicePolicyTestSlice("web-1", "web", "public", "first", "10.1.0.10", v1.ProtocolTCP, 8080))
+
+	protocol, number := v1.ProtocolTCP, intstr.FromInt(8080)
+	port := &v1net.NetworkPolicyPort{Protocol: &protocol, Port: &number}
+	peers := map[string]*portRemoteSubnet{
+		portKey(port): {port: port, subnetMap: map[string]bool{"10.1.0.0/24": true}},
+	}
+	logger := cont.log.WithField("test", t.Name())
+	transient := servicePolicyTestSlice("web-2", "web", "public", "second", "10.1.0.20", v1.ProtocolTCP, 9090)
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(transient))
+	cont.endpointSliceAdded(transient)
+
+	services, retry := cont.buildServiceAugment(nil, &hppv1.HostprotSubj{}, peers, logger)
+	assert.True(t, retry)
+	assert.Empty(t, services)
+
+	// The worker sees the delete without ever publishing the add.
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Delete(transient))
+	cont.endpointSliceDeleted(transient)
+	assert.False(t, cont.reconcileEndpointSlicePolicy("testns/web-2"))
+	services, retry = cont.buildServiceAugment(nil, &hppv1.HostprotSubj{}, peers, logger)
+	assert.False(t, retry)
+	assert.Equal(t, map[string]bool{"testns/web": true}, services)
 }
 
 // TestNetworkPolicyChangedHppOptimization exercises the HppOptimization and
@@ -8262,12 +8396,81 @@ func TestPortKeyProtocolOnlyDistinct(t *testing.T) {
 	tcpKey := portKey(&v1net.NetworkPolicyPort{Protocol: &tcpProto})
 	sctpKey := portKey(&v1net.NetworkPolicyPort{Protocol: &sctpProto})
 
-	assert.Equal(t, "udp-none-", udpKey)
-	assert.Equal(t, "tcp-none-", tcpKey)
-	assert.Equal(t, "sctp-none-", sctpKey)
+	assert.Equal(t, "UDP-none-", udpKey)
+	assert.Equal(t, "TCP-none-", tcpKey)
+	assert.Equal(t, "SCTP-none-", sctpKey)
 	assert.NotEqual(t, udpKey, tcpKey)
 	assert.NotEqual(t, udpKey, sctpKey)
 	assert.NotEqual(t, tcpKey, sctpKey)
+}
 
-	assert.Equal(t, "", portKey(nil))
+func TestNetworkPolicyRenderPolicyTypes(t *testing.T) {
+	const ingress = "networkpolicy-ingress"
+	const egress = "networkpolicy-egress"
+	allowEgress := []v1net.NetworkPolicyEgressRule{{}}
+	for _, mode := range []string{"legacy", "optimized", "direct"} {
+		for _, test := range []struct {
+			name     string
+			types    []v1net.PolicyType
+			rules    []v1net.NetworkPolicyEgressRule
+			subjects []string
+		}{
+			{"ingress-only", []v1net.PolicyType{v1net.PolicyTypeIngress}, nil, []string{ingress}},
+			{"ingress-and-egress", allPolicyTypes, allowEgress, []string{ingress, egress}},
+			{"egress-deny-all", []v1net.PolicyType{v1net.PolicyTypeEgress}, nil, []string{egress}},
+		} {
+			t.Run(mode+"/"+test.name, func(t *testing.T) {
+				cont := newIngressLifecycleController(t, mode)
+				np := netpol("testns", "policy", &metav1.LabelSelector{}, nil, test.rules, test.types)
+				addIngressLifecyclePolicy(t, cont, np)
+				renderIngressLifecycleQueue(t, cont, "testns/policy")
+
+				var subjects []string
+				var egressRules int
+				addSubject := func(name string, rules int) {
+					subjects = append(subjects, name)
+					if name == egress {
+						egressRules = rules
+					}
+				}
+				if cont.config.EnableHppDirect {
+					hash, err := util.CreateCanonicalHashFromNetPol(np)
+					assert.NoError(ingressLifecycleFatalT{t}, err)
+					ref := cont.hppDirRef[strings.ReplaceAll(cont.aciNameForKey("np", hash), "_", "-")]
+					for _, subject := range ref.HppCr.Spec.HostprotSubj {
+						addSubject(subject.Name, len(subject.HostprotRule))
+					}
+				} else {
+					key := "testns/policy"
+					if cont.config.HppOptimization {
+						var err error
+						key, err = util.CreateHashFromNetPol(np)
+						assert.NoError(ingressLifecycleFatalT{t}, err)
+					}
+					for _, obj := range cont.apicConn.GetDesiredState(cont.aciNameForKey("np", key)) {
+						if obj["hostprotPol"] == nil {
+							continue
+						}
+						for _, subject := range obj["hostprotPol"].Children {
+							if body := subject["hostprotSubj"]; body != nil {
+								rules := 0
+								for _, child := range body.Children {
+									if child["hostprotRule"] != nil {
+										rules++
+									}
+								}
+								addSubject(subject.GetAttrStr("name"), rules)
+							}
+						}
+					}
+				}
+				assert.ElementsMatch(t, test.subjects, subjects)
+				if len(test.rules) == 0 {
+					assert.Zero(t, egressRules)
+				} else {
+					assert.Positive(t, egressRules)
+				}
+			})
+		}
+	}
 }
