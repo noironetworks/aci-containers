@@ -18,7 +18,9 @@ package controller
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 
 	"github.com/sirupsen/logrus"
@@ -26,11 +28,11 @@ import (
 	"github.com/noironetworks/aci-containers/pkg/apicapi"
 	"github.com/noironetworks/aci-containers/pkg/metadata"
 	v1 "k8s.io/api/core/v1"
-	v1net "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 )
 
 type Severity int
@@ -332,8 +334,8 @@ func (cont *AciController) podDeleted(obj interface{}) {
 func (cont *AciController) updateCtrNmPortForPod(pod *v1.Pod, podkey string) {
 	cont.indexMutex.Lock()
 	nmport := false
-	for ix := range pod.Spec.Containers {
-		for _, ctrportspec := range pod.Spec.Containers[ix].Ports {
+	for container := range podutil.ContainerIter(&pod.Spec, podutil.Containers|podutil.InitContainers) {
+		for _, ctrportspec := range container.Ports {
 			if ctrportspec.Name != "" {
 				key := portProto(&ctrportspec.Protocol) + "-" + strconv.Itoa(int(ctrportspec.ContainerPort))
 				ctrNmpEntry, ok := cont.ctrPortNameCache[ctrportspec.Name]
@@ -353,23 +355,16 @@ func (cont *AciController) updateCtrNmPortForPod(pod *v1.Pod, podkey string) {
 			}
 		}
 	}
-	cont.indexMutex.Unlock()
+	var policyKeys []string
 	if nmport {
-		for npkey := range cont.nmPortNp {
-			obj, exists, err := cont.networkPolicyIndexer.GetByKey(npkey)
-			if exists && err == nil {
-				np := obj.(*v1net.NetworkPolicy)
-				if !cont.checkPodNmpMatchesNp(npkey, podkey) {
-					continue
-				}
-				cont.indexMutex.Lock()
-				ports := cont.getNetPolTargetPorts(np)
-				cont.updateTargetPortIndex(false, npkey, nil, ports)
-				cont.indexMutex.Unlock()
-				cont.log.Debug("Added Ports: ", ports, "For Network Policy: ", npkey)
-				cont.queueNetPolUpdateByKey(npkey)
-			}
+		policyKeys = slices.Collect(maps.Keys(cont.nmPortNp))
+	}
+	cont.indexMutex.Unlock()
+	for _, npkey := range policyKeys {
+		if !cont.checkPodNmpMatchesNp(npkey, podkey) {
+			continue
 		}
+		cont.queueNetPolUpdateByKey(npkey)
 	}
 }
 
@@ -377,8 +372,8 @@ func (cont *AciController) deleteCtrNmPortForPod(pod *v1.Pod, podkey string) {
 	cont.indexMutex.Lock()
 	cont.removePodFromNode(pod.Spec.NodeName, podkey)
 	nmport := false
-	for ix := range pod.Spec.Containers {
-		for _, ctrportspec := range pod.Spec.Containers[ix].Ports {
+	for container := range podutil.ContainerIter(&pod.Spec, podutil.Containers|podutil.InitContainers) {
+		for _, ctrportspec := range container.Ports {
 			if ctrportspec.Name != "" {
 				ctrNmpEntry, ok := cont.ctrPortNameCache[ctrportspec.Name]
 				if ok {
@@ -388,10 +383,6 @@ func (cont *AciController) deleteCtrNmPortForPod(pod *v1.Pod, podkey string) {
 						delete(pods, podkey)
 						if len(pods) == 0 {
 							delete(ctrNmpEntry.ctrNmpToPods, key)
-							portkey := portProto(&ctrportspec.Protocol) + "-name-" + ctrportspec.Name
-							if entry, exists := cont.targetPortIndex[portkey]; exists {
-								delete(entry.portMapping.portServiceMap, int(ctrportspec.ContainerPort))
-							}
 						}
 					}
 					if len(ctrNmpEntry.ctrNmpToPods) == 0 {
@@ -402,13 +393,15 @@ func (cont *AciController) deleteCtrNmPortForPod(pod *v1.Pod, podkey string) {
 			}
 		}
 	}
-	cont.indexMutex.Unlock()
+	var policyKeys []string
 	if nmport {
-		for npkey := range cont.nmPortNp {
-			if !cont.checkPodNmpMatchesNp(npkey, podkey) {
-				continue
-			}
-			cont.queueNetPolUpdateByKey(npkey)
+		policyKeys = slices.Collect(maps.Keys(cont.nmPortNp))
+	}
+	cont.indexMutex.Unlock()
+	for _, npkey := range policyKeys {
+		if !cont.podMatchesEgressNamedPort(npkey, pod) {
+			continue
 		}
+		cont.queueNetPolUpdateByKey(npkey)
 	}
 }
