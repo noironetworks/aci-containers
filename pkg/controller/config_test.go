@@ -15,9 +15,11 @@
 package controller
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -99,4 +101,36 @@ func TestInitFlags(t *testing.T) {
 	assert.Equal(t, expConfig, config)
 	fmt.Println(expConfig)
 	fmt.Println(config)
+}
+
+func TestInvalidApicRefreshTickerAdjust(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		refresh          string
+		adjustment       string
+		effectiveRefresh string
+	}{
+		{name: "zero adjustment", refresh: "300", adjustment: "0", effectiveRefresh: "300"},
+		{name: "negative adjustment", refresh: "300", adjustment: "-1", effectiveRefresh: "300"},
+		{name: "equal settings", refresh: "300", adjustment: "300", effectiveRefresh: "300"},
+		{name: "adjustment exceeds refresh", refresh: "300", adjustment: "301", effectiveRefresh: "300"},
+		{name: "adjustment equals default refresh", adjustment: "1800", effectiveRefresh: "1800"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			log := logrus.New()
+			log.SetOutput(&logs)
+			log.ExitFunc = func(code int) { panic(code) }
+			config := &ControllerConfig{
+				ApicRefreshTimer:        tt.refresh,
+				ApicRefreshTickerAdjust: tt.adjustment,
+			}
+			cont := &AciController{log: log, config: config}
+
+			assert.PanicsWithValue(t, 1, func() { cont.Run(nil) })
+			assert.Contains(t, logs.String(), fmt.Sprintf(
+				"apic-refreshticker-adjust (%s seconds) must be positive and less than apic-refreshtime (%s seconds)",
+				tt.adjustment, tt.effectiveRefresh))
+		})
+	}
 }

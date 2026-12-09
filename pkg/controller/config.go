@@ -78,15 +78,12 @@ type ControllerConfig struct {
 	// The number of seconds that APIC should wait before timing
 	// out a subscription on a websocket connection. If not
 	// explicitly set, then a default of 1800 seconds will
-	// be sent in websocket subscriptions. If it is set to 0,
-	// then a timeout will not be sent in websocket
-	// subscriptions, and APIC will use it's default timeout
-	// of 80 seconds. If set to a non-zero value, then the
-	// timeout value will be provided when we subscribe to
-	// a URL on APIC. NOTE: the subscription timeout is not
-	// supported by APIC versions before 3.2(3), so this
-	// value must not be set when used with APIC versions
-	// older than that release.
+	// be sent in websocket subscriptions. Explicit values must
+	// be between 300 and 43200 seconds, inclusive. The timeout
+	// value will be provided when we subscribe to a URL on APIC.
+	// NOTE: the subscription timeout is not supported by APIC
+	// versions before 3.2(3), so this value must not be set
+	// when used with APIC versions older than that release.
 	// Also, note that this is a string.
 	ApicRefreshTimer string `json:"apic-refreshtime,omitempty"`
 
@@ -99,7 +96,8 @@ type ControllerConfig struct {
 	ApicSubscriptionDelay int `json:"apic-subscription-delay,omitempty"`
 
 	// How early (seconds) the subscriptions to be refreshed than
-	// actual subscription refresh-timeout. Will be defaulted to 150Seconds.
+	// actual subscription refresh-timeout. Will be defaulted to 210 seconds.
+	// Must be greater than 0 and less than the effective refresh timeout.
 	ApicRefreshTickerAdjust string `json:"apic-refreshticker-adjust,omitempty"`
 
 	// A path for a PEM-encoded private key for client certificate

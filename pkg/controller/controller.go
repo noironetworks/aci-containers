@@ -853,13 +853,17 @@ func (cont *AciController) Run(stopCh <-chan struct{}) {
 		panic(err)
 	}
 
-	// If RefreshTickerAdjustInterval is not defined, default to 150Sec.
+	// If RefreshTickerAdjustInterval is not defined, default to 210 seconds.
 	if cont.config.ApicRefreshTickerAdjust == "" {
 		cont.config.ApicRefreshTickerAdjust = "210"
 	}
 	refreshTickerAdjust, err := strconv.Atoi(cont.config.ApicRefreshTickerAdjust)
 	if err != nil {
 		panic(err)
+	}
+	if refreshTickerAdjust <= 0 || refreshTickerAdjust >= refreshTimeout {
+		cont.log.Fatalf("apic-refreshticker-adjust (%d seconds) must be positive and less than apic-refreshtime (%d seconds)",
+			refreshTickerAdjust, refreshTimeout)
 	}
 
 	// If not defined, default to 900s
