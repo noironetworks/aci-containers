@@ -22,11 +22,18 @@ class CallerContract(unittest.TestCase):
     def test_exact_cicd_pin_required_and_checked_before_credentials(self):
         text=self.path.read_text()
         self.assertNotIn('CICD_BRANCH',text)
-        pins=[]
-        for env in [self.workflow.get('env',{})]+[job.get('env',{}) for job in self.workflow['jobs'].values()]:
-            if 'CICD_COMMIT' in env:
-                pins.append(env['CICD_COMMIT'])
-        self.assertTrue(any(p=='REVIEWED_CICD_COMMIT_REQUIRED' or re.fullmatch('[0-9a-f]{40}',p) for p in pins))
+        jobs = self.workflow['jobs']
+        producer = jobs['validate-source']
+        self.assertNotIn('CICD_COMMIT', self.workflow.get('env', {}))
+        self.assertEqual(producer['outputs']['cicd-sha'], '${{ steps.cicd-release.outputs.sha }}')
+        resolvers = [(job, step) for job in jobs.values() for step in job['steps']
+                     if 'git ls-remote' in step.get('run', '')]
+        self.assertEqual(len(resolvers), 1)
+        self.assertIs(resolvers[0][0], producer)
+        self.assertIn('refs/tags/gha-main-', resolvers[0][1]['run'])
+        for name, job in jobs.items():
+            if name != 'validate-source' and any('CICD_COMMIT' in str(step) for step in job['steps']):
+                self.assertEqual(job['env']['CICD_COMMIT'], '${{ needs.validate-source.outputs.cicd-sha }}')
         for job in self.workflow['jobs'].values():
             reviewed=False
             pinned_checkout=False

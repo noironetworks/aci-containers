@@ -13,7 +13,6 @@ permissions:
 
 env:
   GO_VERSION: "1.26.10"
-  CICD_COMMIT: 93ea38f215c3952cb38b6251919d02fb872feb0c
   CI_IMAGE_WORKFLOW: aci-containers-images.yml
 
 concurrency:
@@ -117,6 +116,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     outputs:
+      cicd-sha: ${{ steps.cicd-release.outputs.sha }}
       release-tag: ${{ steps.source.outputs.release_tag }}
       source-sha: ${{ steps.source.outputs.source_sha }}
       tag-object: ${{ steps.source.outputs.tag_object }}
@@ -183,6 +183,25 @@ jobs:
             echo "skip_status=${SKIP_CICD_STATUS}"
           } >> "${GITHUB_OUTPUT}"
 
+      - name: Resolve approved CICD release revision
+        id: cicd-release
+        shell: bash
+        env:
+          CICD_RELEASE: ${{ steps.source.outputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          [[ "${CICD_RELEASE}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          # The release owner creates this protected, write-once lightweight tag
+          # from the approved CICD main revision before tagging any product.
+          ref="refs/tags/gha-main-${CICD_RELEASE}"
+          row="$(git ls-remote --exit-code --refs https://github.com/noironetworks/cicd.git "${ref}")"
+          IFS=$'	' read -r sha resolved_ref <<< "${row}"
+          if [[ "${row}" == *$'\n'* || "${resolved_ref}" != "${ref}" || ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid CICD release ref ${ref}"
+            exit 1
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
   build-and-publish:
     name: Build and publish images
     needs: [validate-source]
@@ -195,6 +214,7 @@ jobs:
       status-artifact: ${{ steps.evidence.outputs.prepared == 'true' && steps.logs.outputs.artifact-id && format('aci-containers-images-{0}-{1}', github.run_id, github.run_attempt) || '' }}
       evidence-run-attempt: ${{ github.run_attempt }}
     env:
+      CICD_COMMIT: ${{ needs.validate-source.outputs.cicd-sha }}
       TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
       TRAVIS_COMMIT: ${{ needs.validate-source.outputs.source-sha }}
       TRAVIS_BUILD_NUMBER: ${{ github.run_number }}
@@ -343,6 +363,7 @@ jobs:
       contents: read
       actions: read
     env:
+      CICD_COMMIT: ${{ needs.validate-source.outputs.cicd-sha }}
       TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
       TRAVIS_COMMIT: ${{ needs.validate-source.outputs.source-sha }}
       EVIDENCE_RUN_ATTEMPT: ${{ needs.build-and-publish.outputs.evidence-run-attempt }}
