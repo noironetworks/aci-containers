@@ -239,8 +239,8 @@ func (cont *testAciController) InitController() {
 	cont.initNetPolPodIndex()
 	cont.initErspanPolPodIndex()
 	cont.endpointsIpIndex = cidranger.NewPCTrieRanger()
-	cont.targetPortIndex = make(map[string]*portIndexEntry)
-	cont.namedPortServiceIndex = make(map[string]*namedPortServiceIndexEntry)
+	cont.targetPortIndex = make(map[string]targetSourcesByService)
+	cont.namedPortServiceIndex = make(map[string]namedPortServiceIndexEntry)
 	cont.netPolSubnetIndex = cidranger.NewPCTrieRanger()
 
 }

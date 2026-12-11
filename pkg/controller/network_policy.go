@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"reflect"
 	"slices"
@@ -556,7 +557,7 @@ func (cont *AciController) createStaticNetPolCrs() {
 				},
 			},
 		}
-		cont.addToHppDirCache(hppName, labelKey, hpp, nil)
+		cont.addToHppDirCache(hppName, labelKey, hpp, nil, nil)
 		cont.queueHppUpdateByKey(hppName)
 	}
 
@@ -903,6 +904,10 @@ func (cont *AciController) updateIpIndexEntry(index cidranger.Ranger,
 	} else {
 		var existing bool
 		for _, entryObj := range entries {
+			// More-specific prefixes have independent registrations.
+			if !netEqual(entryObj.Network(), *cidr) {
+				continue
+			}
 			entry := entryObj.(*ipIndexEntry)
 			if entry.keys[key] {
 				existing = true
@@ -970,56 +975,6 @@ func (cont *AciController) updateIpIndex(index cidranger.Ranger,
 	}
 }
 
-func (cont *AciController) updateTargetPortIndex(service bool, key string,
-	oldPorts map[string]targetPort, newPorts map[string]targetPort) {
-	for portkey := range oldPorts {
-		if _, ok := newPorts[portkey]; ok {
-			continue
-		}
-
-		entry, ok := cont.targetPortIndex[portkey]
-		if !ok {
-			continue
-		}
-
-		if service {
-			entry.removeServiceKey(key)
-		} else {
-			delete(entry.networkPolicyKeys, key)
-		}
-		if !entry.hasServiceKeys() && len(entry.networkPolicyKeys) == 0 {
-			delete(cont.targetPortIndex, portkey)
-		}
-	}
-	for portkey, port := range newPorts {
-		if _, ok := oldPorts[portkey]; ok {
-			continue
-		}
-		entry := cont.targetPortIndex[portkey]
-		if entry == nil {
-			entry = &portIndexEntry{
-				portMapping:       port,
-				networkPolicyKeys: make(map[string]bool),
-			}
-			cont.targetPortIndex[portkey] = entry
-		} else {
-			for p, svcKeys := range port.portServiceMap {
-				if entry.portMapping.portServiceMap[p] == nil {
-					entry.portMapping.portServiceMap[p] = svcKeys
-				} else if svcKeys != nil {
-					for sk := range svcKeys {
-						entry.portMapping.portServiceMap[p][sk] = true
-					}
-				}
-			}
-		}
-
-		if !service {
-			entry.networkPolicyKeys[key] = true
-		}
-	}
-}
-
 func (cont *AciController) getPortNumsFromPortName(podKeys []string, portName string) map[int]bool {
 	return cont.getPodPortNumsFromPortName(podKeys, portName, false)
 }
@@ -1049,64 +1004,6 @@ func (cont *AciController) getPodPortNumsFromPortName(podKeys []string, portName
 		cont.log.Infof("No matching portnumbers for portname %s: ", portName)
 	}
 	cont.log.Debug("PortName: ", portName, "Mapping port numbers: ", ports)
-	return ports
-}
-
-// get a map of target ports for egress rules that have no "To" clause
-func (cont *AciController) getNetPolTargetPorts(np *v1net.NetworkPolicy) map[string]targetPort {
-	ports := make(map[string]targetPort)
-	for _, egress := range np.Spec.Egress {
-		if len(egress.To) != 0 && !isNamedPortPresenInNp(np) {
-			continue
-		}
-		for _, port := range egress.Ports {
-			if port.Port == nil {
-				continue
-			}
-			proto := v1.ProtocolTCP
-			if port.Protocol != nil {
-				proto = *port.Protocol
-			}
-			npKey, _ := cache.MetaNamespaceKeyFunc(np)
-			var key string
-			portnums := make(map[int]map[string]bool)
-			if port.Port.Type == intstr.Int {
-				key = portProto(&proto) + "-num-" + port.Port.String()
-				portnums[port.Port.IntValue()] = nil
-			} else {
-				if len(egress.To) != 0 {
-					// TODO optimize this code instead going through all matching pods every time
-					podKeys := cont.netPolEgressPods.GetPodForObj(npKey)
-					numericPorts := cont.getPortNumsFromPortName(podKeys, port.Port.String())
-					for p := range numericPorts {
-						portnums[p] = nil
-					}
-				} else {
-					ctrNmpEntry, ok := cont.ctrPortNameCache[port.Port.String()]
-					if ok {
-						for key := range ctrNmpEntry.ctrNmpToPods {
-							val := strings.Split(key, "-")
-							if len(val) != 2 {
-								continue
-							}
-							if val[0] == portProto(&proto) {
-								port, _ := strconv.Atoi(val[1])
-								portnums[port] = nil
-							}
-						}
-					}
-				}
-				if len(portnums) == 0 {
-					continue
-				}
-				key = portProto(&proto) + "-name-" + port.Port.String()
-			}
-			ports[key] = targetPort{
-				proto:          proto,
-				portServiceMap: portnums,
-			}
-		}
-	}
 	return ports
 }
 
@@ -1612,22 +1509,6 @@ func (cont *AciController) buildLocalNetPolSubjRules(
 	}
 }
 
-func (cont *AciController) getPortNums(port *v1net.NetworkPolicyPort) map[int]map[string]bool {
-	portkey := portKey(port)
-	cont.indexMutex.Lock()
-	defer cont.indexMutex.Unlock()
-	cont.log.Debug("PortKey1: ", portkey)
-	entry := cont.targetPortIndex[portkey]
-	if entry == nil || len(entry.portMapping.portServiceMap) == 0 {
-		return nil
-	}
-	result := make(map[int]map[string]bool, len(entry.portMapping.portServiceMap))
-	for p, svcKeys := range entry.portMapping.portServiceMap {
-		result[p] = maps.Clone(svcKeys)
-	}
-	return result
-}
-
 // getNamedPortIPMap resolves a named port to a map of portNumber -> []podIPs.
 // Each pod that defines the named port contributes its IP to the list for the
 // specific port number that the named port resolves to on that pod. This allows
@@ -1678,12 +1559,9 @@ func portProto(protocol *v1.Protocol) string {
 }
 
 func portKey(p *v1net.NetworkPolicyPort) string {
-	if p == nil {
-		return ""
-	}
-
+	proto := string(normalizedServiceProtocol(p.Protocol))
 	if p.Port == nil {
-		return portProto(p.Protocol) + "-none-"
+		return proto + "-none-"
 	}
 
 	portType := ""
@@ -1694,43 +1572,44 @@ func portKey(p *v1net.NetworkPolicyPort) string {
 		portType = "name"
 	}
 	port = p.Port.String()
-	return portProto(p.Protocol) + "-" + portType + "-" + port
+	portkey := proto + "-" + portType + "-" + port
+	if p.Port.Type == intstr.Int && p.EndPort != nil {
+		portkey += "-end-" + strconv.Itoa(int(*p.EndPort))
+	}
+	return portkey
 }
 
-func checkEndpointslices(subnetIndex cidranger.Ranger,
-	addresses []string) bool {
-	for _, addr := range addresses {
-		ip := net.ParseIP(addr)
-		if ip == nil {
-			return false
-		}
-		contains, err := subnetIndex.Contains(ip)
-		if err != nil || !contains {
-			return false
+func checkEndpointslices(subnetIndex cidranger.Ranger, endpoints []discovery.Endpoint) bool {
+	for _, endpoint := range endpoints {
+		for _, addr := range endpoint.Addresses {
+			ip := net.ParseIP(addr)
+			if ip == nil {
+				return false
+			}
+			contains, err := subnetIndex.Contains(ip)
+			if err != nil || !contains {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 type portRemoteSubnet struct {
-	port           *v1net.NetworkPolicyPort
-	subnetMap      map[string]bool
-	hasNamedTarget bool
+	port      *v1net.NetworkPolicyPort
+	subnetMap map[string]bool
 }
 
 func updatePortRemoteSubnets(portRemoteSubs map[string]*portRemoteSubnet,
-	portkey string, port *v1net.NetworkPolicyPort, subnetMap map[string]bool,
-	hasNamedTarget bool) {
+	portkey string, port *v1net.NetworkPolicyPort, subnetMap map[string]bool) {
 	if prs, ok := portRemoteSubs[portkey]; ok {
 		for s := range subnetMap {
 			prs.subnetMap[s] = true
 		}
-		prs.hasNamedTarget = hasNamedTarget || prs.hasNamedTarget
 	} else {
 		portRemoteSubs[portkey] = &portRemoteSubnet{
-			port:           port,
-			subnetMap:      subnetMap,
-			hasNamedTarget: hasNamedTarget,
+			port:      port,
+			subnetMap: subnetMap,
 		}
 	}
 }
@@ -1748,49 +1627,62 @@ type portServiceAugment struct {
 	ipMap map[string]bool
 }
 
-func updateServiceAugment(portAugments map[string]*portServiceAugment, proto, port, ip string) {
-	key := protoPortKey(proto, port, "")
-	if psa, ok := portAugments[key]; ok {
-		psa.ipMap[ip] = true
-	} else {
-		portAugments[key] = &portServiceAugment{
+// updateServiceAugment merges a nonempty frontend IP set into one protocol and port rule.
+func updateServiceAugment(portAugments map[string]*portServiceAugment, proto, frontendPort string, frontendIPs map[string]bool) {
+	key := protoPortKey(proto, frontendPort, "")
+	augment := portAugments[key]
+	if augment == nil {
+		augment = &portServiceAugment{
 			proto: proto,
-			port:  port,
-			ipMap: map[string]bool{ip: true},
+			port:  frontendPort,
+			ipMap: make(map[string]bool, len(frontendIPs)),
 		}
+		portAugments[key] = augment
 	}
+	maps.Copy(augment.ipMap, frontendIPs)
 }
 
-func updateServiceAugmentForService(portAugments map[string]*portServiceAugment,
-	proto, port string, service *v1.Service) {
-	clusterIPs := service.Spec.ClusterIPs
-	if len(clusterIPs) == 0 {
-		clusterIPs = []string{service.Spec.ClusterIP}
+func servicePolicyPortBounds(port *v1net.NetworkPolicyPort) (int, int) {
+	start := port.Port.IntValue()
+	end := start
+	if port.EndPort != nil {
+		end = int(*port.EndPort)
 	}
-	for _, ip := range clusterIPs {
-		if ip != "" && ip != v1.ClusterIPNone {
-			updateServiceAugment(portAugments, proto, port, ip)
-		}
-	}
-	for _, ig := range service.Status.LoadBalancer.Ingress {
-		if ig.IP == "" {
-			continue
-		}
-		updateServiceAugment(portAugments,
-			proto, port, ig.IP)
-	}
+	return start, end
 }
 
-// build service augment by matching peers against the endpoints ip
-// index
+// servicePolicyPortAllowed checks every published backend of one Service port.
+// With no slice ports, a numeric policy can match the declared numeric target.
+func servicePolicyPortAllowed(port *v1net.NetworkPolicyPort, startPort, endPort int, servicePort v1.ServicePort,
+	indexedPort *namedPortServiceIndexPort) bool {
+	if port.Port.Type == intstr.String {
+		if indexedPort == nil || len(indexedPort.resolvedPortBySlice) == 0 {
+			return false
+		}
+		return countContributingSlices(indexedPort.sliceKeysByPodPortName[port.Port.String()]) == len(indexedPort.resolvedPortBySlice)
+	}
+	if indexedPort == nil || len(indexedPort.resolvedPortBySlice) == 0 {
+		target := servicePolicyTargetPort(servicePort)
+		targetPortNumber := int(target.IntVal)
+		return target.Type == intstr.Int && targetPortNumber >= startPort && targetPortNumber <= endPort
+	}
+	for _, resolvedPortNumber := range indexedPort.resolvedPortBySlice {
+		if resolvedPortNumber < startPort || resolvedPortNumber > endPort {
+			return false
+		}
+	}
+	return true
+}
+
+// getServiceAugmentBySubnet finds Services through indexed representative IPs
+// and verifies every backend of each candidate port in the live slice cache.
 func (cont *AciController) getServiceAugmentBySubnet(
 	prs *portRemoteSubnet, portAugments map[string]*portServiceAugment,
-	logger *logrus.Entry) {
-	matchedServices := make(map[string]bool)
+	logger *logrus.Entry) (map[string]bool, bool) {
+	candidateServiceKeys := make(map[string]bool)
+	augmentedServiceKeys := make(map[string]bool)
 	subnetIndex := cidranger.NewPCTrieRanger()
 
-	// find candidate service endpoints objects that include
-	// endpoints selected by the egress rule
 	cont.indexMutex.Lock()
 	for sub := range prs.subnetMap {
 		cidr := parseCIDR(sub)
@@ -1805,176 +1697,145 @@ func (cont *AciController) getServiceAugmentBySubnet(
 			continue
 		}
 		for _, entry := range entries {
-			e := entry.(*ipIndexEntry)
-			for servicekey := range e.keys {
-				matchedServices[servicekey] = true
-			}
+			maps.Copy(candidateServiceKeys, entry.(*ipIndexEntry).keys)
 		}
 	}
 	cont.indexMutex.Unlock()
 
-	// if all endpoints are selected by egress rule, allow egress
-	// to the service cluster IP as well as to the endpoints
-	// themselves
-	for servicekey := range matchedServices {
-		serviceobj, _, err := cont.serviceIndexer.GetByKey(servicekey)
+	retry := false
+	for serviceKey := range candidateServiceKeys {
+		obj, exists, err := cont.serviceIndexer.GetByKey(serviceKey)
 		if err != nil {
 			logger.Error("Could not lookup service for "+
-				servicekey+": ", err.Error())
+				serviceKey+": ", err.Error())
 			continue
 		}
-		if serviceobj == nil {
+		if !exists {
+			// Service add requeues peer policies using the indexed representatives.
 			continue
 		}
-		service := serviceobj.(*v1.Service)
-		cont.serviceEndPoints.SetNpServiceAugmentForService(servicekey, service,
-			prs, portAugments, subnetIndex, logger)
+		addedFrontendPermit, needsRetry := cont.serviceEndPoints.SetNpServiceAugmentForService(serviceKey,
+			obj.(*v1.Service), prs, portAugments, subnetIndex, logger)
+		if addedFrontendPermit {
+			augmentedServiceKeys[serviceKey] = true
+		}
+		retry = retry || needsRetry
 	}
+	return augmentedServiceKeys, retry
 }
 
-// getServiceAugmentByPort builds service augment by matching against
-// services with a given target port.
+// getServiceAugmentByPort finds Services by target port and verifies each port
+// against the published slice contributions for its name and protocol.
 func (cont *AciController) getServiceAugmentByPort(
 	prs *portRemoteSubnet, portAugments map[string]*portServiceAugment,
-	logger *logrus.Entry) {
+	logger *logrus.Entry) map[string]bool {
 	// nil port means it matches against all ports.  If we're here, it
 	// means this is a rule that matches all ports with all
 	// destinations, so there's no need to augment anything.
-	if prs.port == nil ||
-		prs.port.Port == nil {
-		return
+	policyPort := prs.port
+	if policyPort == nil || policyPort.Port == nil {
+		return nil
 	}
-
-	portkey := portKey(prs.port)
 	cont.indexMutex.Lock()
 	defer cont.indexMutex.Unlock()
-	entries := make(map[string]map[string]bool)
-	entry := cont.targetPortIndex[portkey]
-	if entry == nil {
-		return
-	}
-	if prs.port.Port.Type == intstr.String {
-		// Named port in netpol
-		for port, svcKeys := range entry.portMapping.portServiceMap {
-			if len(svcKeys) > 0 {
-				portstring := strconv.Itoa(port)
-				entries[portstring] = svcKeys
-			}
+
+	candidateServiceKeys := make(map[string]bool)
+	addCandidates := func(sourcesByService targetSourcesByService) {
+		for serviceKey := range sourcesByService {
+			candidateServiceKeys[serviceKey] = true
 		}
-	} else if prs.port.EndPort != nil {
-		// Port Range in netpol
-		startPort := prs.port.Port.IntValue()
-		endPort := int(*prs.port.EndPort)
+	}
+	protocol := normalizedServiceProtocol(policyPort.Protocol)
+	proto := portProto(&protocol)
+	var startPort, endPort int
+	if policyPort.EndPort != nil || policyPort.Port.Type != intstr.String {
+		startPort, endPort = servicePolicyPortBounds(policyPort)
+	}
+	if policyPort.EndPort == nil {
+		addCandidates(cont.targetPortIndex[portKey(policyPort)])
+	} else {
 		rangeSize := endPort - startPort + 1
-		proto := portProto(prs.port.Protocol)
+		protoPrefix := string(protocol) + "-num-"
 		if rangeSize < len(cont.targetPortIndex) {
-			for port := startPort; port <= endPort; port++ {
-				portstring := strconv.Itoa(port)
-				key := proto + "-num-" + portstring
-				portEntry := cont.targetPortIndex[key]
-				if portEntry != nil {
-					entries[portstring] = portEntry.portMapping.portServiceMap[port]
-				}
+			for portNum := startPort; portNum <= endPort; portNum++ {
+				addCandidates(cont.targetPortIndex[protoPrefix+strconv.Itoa(portNum)])
 			}
 		} else {
-			protoPrefix := proto + "-num-"
-			for portkey, portEntry := range cont.targetPortIndex {
-				if !strings.HasPrefix(portkey, protoPrefix) {
+			for targetKey, sourcesByService := range cont.targetPortIndex {
+				if !strings.HasPrefix(targetKey, protoPrefix) {
 					continue
 				}
-				portNumStr := strings.TrimPrefix(portkey, protoPrefix)
+				portNumStr := strings.TrimPrefix(targetKey, protoPrefix)
 				portNum, err := strconv.Atoi(portNumStr)
 				if err != nil {
 					continue
 				}
 				if portNum >= startPort && portNum <= endPort {
-					portstring := strconv.Itoa(portNum)
-					entries[portstring] = portEntry.portMapping.portServiceMap[portNum]
+					addCandidates(sourcesByService)
 				}
 			}
 		}
-		// Look through services with named target ports as well.
-		for serviceKey, namedSvcEntry := range cont.namedPortServiceIndex {
-			for _, svcPortEntry := range *namedSvcEntry {
-				// Named ports that resolve to a single port number are
-				// already handled above via the -num- entries in
-				// targetPortIndex.
-				if len(svcPortEntry.resolvedPorts) <= 1 {
-					continue
-				}
-				// Check if ALL resolved ports are within the range (all-or-nothing semantics)
-				allInRange := true
-				for resolvedPort := range svcPortEntry.resolvedPorts {
-					if resolvedPort < startPort || resolvedPort > endPort {
-						allInRange = false
-						break
-					}
-				}
-				if allInRange {
-					portstring := svcPortEntry.targetPortName
-					if _, ok := entries[portstring]; !ok {
-						entries[portstring] = map[string]bool{serviceKey: true}
-					} else {
-						entries[portstring][serviceKey] = true
-					}
-				}
-			}
-		}
-	} else if len(entry.portMapping.portServiceMap) > 0 {
-		// Single numeric portNum in netpol
-		portNum := prs.port.Port.IntValue()
-		entries[prs.port.Port.String()] = entry.portMapping.portServiceMap[portNum]
-	}
-	for key, servicekeys := range entries {
-		for servicekey := range servicekeys {
-			serviceobj, _, err := cont.serviceIndexer.GetByKey(servicekey)
-			if err != nil {
-				logger.Error("Could not lookup service for "+
-					servicekey+": ", err.Error())
+		// Slices that resolve a named target to different backend numbers
+		// publish no single -num- key for that port. Check the numbers for range matches.
+	namedTargets:
+		for serviceKey := range cont.namedTargetServices {
+			if candidateServiceKeys[serviceKey] {
 				continue
 			}
-			if serviceobj == nil {
-				continue
-			}
-			service := serviceobj.(*v1.Service)
-
-			for _, svcPort := range service.Spec.Ports {
-				if svcPort.Protocol != *prs.port.Protocol {
+			for portKey, indexedPort := range cont.namedPortServiceIndex[serviceKey].ports {
+				if portKey.protocol != protocol {
 					continue
 				}
-				// Handle the case where the NP specifies a numeric port
-				// but the service has a named targetPort. The key in
-				// entries is the resolved numeric port, so it won't match
-				// svcPort.TargetPort.String() directly. We check if the
-				// named targetPort resolves to exactly one numeric port
-				// (all-or-nothing) and whether that port matches the key.
-				match := false
-				if indexEntry, ok := cont.namedPortServiceIndex[servicekey]; ok {
-					if svcPortIdxEntry, ok := (*indexEntry)[svcPort.Name]; ok && len(svcPortIdxEntry.resolvedPorts) == 1 {
-						intKey, error := strconv.Atoi(key)
-						if error == nil && svcPortIdxEntry.resolvedPorts[intKey] {
-							match = true
-						}
+				for _, resolvedPortNumber := range indexedPort.resolvedPortBySlice {
+					if resolvedPortNumber >= startPort && resolvedPortNumber <= endPort {
+						candidateServiceKeys[serviceKey] = true
+						continue namedTargets
 					}
 				}
-				svcTargetPort := svcPort.TargetPort.String()
-				if !match && svcTargetPort != key && svcTargetPort != prs.port.Port.String() {
-					continue
-				}
-				proto := portProto(&svcPort.Protocol)
-				port := strconv.Itoa(int(svcPort.Port))
-
-				updateServiceAugmentForService(portAugments,
-					proto, port, service)
-
-				logger.WithFields(logrus.Fields{
-					"proto":   proto,
-					"port":    port,
-					"service": servicekey,
-				}).Debug("Allowing egress for service by port")
 			}
 		}
 	}
+
+	augmentedServiceKeys := make(map[string]bool)
+	for servicekey := range candidateServiceKeys {
+		serviceobj, exists, err := cont.serviceIndexer.GetByKey(servicekey)
+		if err != nil {
+			logger.Error("Could not lookup service for "+
+				servicekey+": ", err.Error())
+			continue
+		}
+		if !exists {
+			// Service add requeues port-only policies after publishing its targets.
+			continue
+		}
+		service := serviceobj.(*v1.Service)
+		indexedServicePorts := cont.namedPortServiceIndex[servicekey].ports
+		var frontendIPs map[string]bool
+		for _, svcPort := range service.Spec.Ports {
+			if normalizedServiceProtocol(&svcPort.Protocol) != protocol {
+				continue
+			}
+			indexedPort := indexedServicePorts[portNameProtocol{svcPort.Name, protocol}]
+			if !servicePolicyPortAllowed(policyPort, startPort, endPort, svcPort, indexedPort) {
+				continue
+			}
+			if frontendIPs == nil {
+				frontendIPs = servicePolicyFrontendIPs(service)
+				if len(frontendIPs) == 0 {
+					break
+				}
+			}
+			frontendPort := strconv.Itoa(int(svcPort.Port))
+			updateServiceAugment(portAugments, proto, frontendPort, frontendIPs)
+			augmentedServiceKeys[servicekey] = true
+			logger.WithFields(logrus.Fields{
+				"proto":   proto,
+				"port":    frontendPort,
+				"service": servicekey,
+			}).Debug("Allowing egress for service by port")
+		}
+	}
+	return augmentedServiceKeys
 }
 
 // The egress NetworkPolicy API were designed with the iptables
@@ -2015,15 +1876,19 @@ func (cont *AciController) getServiceAugmentByPort(
 // efficient matching when allowing egress to all.
 func (cont *AciController) buildServiceAugment(subj apicapi.ApicObject,
 	localsubj *hppv1.HostprotSubj,
-	portRemoteSubs map[string]*portRemoteSubnet, logger *logrus.Entry) {
+	portRemoteSubs map[string]*portRemoteSubnet, logger *logrus.Entry) (map[string]bool, bool) {
 	portAugments := make(map[string]*portServiceAugment)
+	augmentedServiceKeys := make(map[string]bool)
+	requeue := false
 	for _, prs := range portRemoteSubs {
 		// TODO ipv6
 		if prs.subnetMap["0.0.0.0/0"] {
-			cont.getServiceAugmentByPort(prs, portAugments, logger)
-		} else {
-			cont.getServiceAugmentBySubnet(prs, portAugments, logger)
+			maps.Copy(augmentedServiceKeys, cont.getServiceAugmentByPort(prs, portAugments, logger))
+			continue
 		}
+		ruleAugmentedServiceKeys, ruleNeedsRetry := cont.getServiceAugmentBySubnet(prs, portAugments, logger)
+		maps.Copy(augmentedServiceKeys, ruleAugmentedServiceKeys)
+		requeue = requeue || ruleNeedsRetry
 	}
 	for _, augment := range portAugments {
 		var remoteIpsv4 []string
@@ -2067,6 +1932,7 @@ func (cont *AciController) buildServiceAugment(subj apicapi.ApicObject,
 			}
 		}
 	}
+	return augmentedServiceKeys, requeue
 }
 
 func isAllowAllForAllNamespaces(peers []v1net.NetworkPolicyPeer) bool {
@@ -2275,7 +2141,7 @@ func (cont *AciController) createNodeHostProtPol(name, nodeName string, nodeIps 
 		cont.clearNodeHostprotRemoteIps(nodeName)
 	}
 
-	cont.addToHppDirCache(hppName, name, hpp, nil)
+	cont.addToHppDirCache(hppName, name, hpp, nil, nil)
 	cont.queueHppUpdateByKey(hppName)
 }
 
@@ -2320,10 +2186,13 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 			peerPods = append(peerPods, pod)
 		}
 	}
+	// The API server defaults policyTypes before the informer sees the policy.
 	ptypeset := make(map[v1net.PolicyType]bool)
 	for _, t := range np.Spec.PolicyTypes {
 		ptypeset[t] = true
 	}
+	var augmentedServiceKeys map[string]bool
+	var retry bool
 
 	if !cont.config.EnableHppDirect {
 		var labelKey string
@@ -2340,7 +2209,7 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 		hpp := apicapi.NewHostprotPol(cont.config.AciPolicyTenant, labelKey)
 
 		// Generate ingress policies
-		if np.Spec.PolicyTypes == nil || ptypeset[v1net.PolicyTypeIngress] {
+		if ptypeset[v1net.PolicyTypeIngress] {
 			subjIngress :=
 				apicapi.NewHostprotSubj(hpp.GetDn(), "networkpolicy-ingress")
 
@@ -2352,12 +2221,10 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 			hpp.AddChild(subjIngress)
 		}
 		// Generate egress policies
-		if np.Spec.PolicyTypes == nil || ptypeset[v1net.PolicyTypeEgress] {
-			subjEgress :=
-				apicapi.NewHostprotSubj(hpp.GetDn(), "networkpolicy-egress")
-
-			portRemoteSubs := make(map[string]*portRemoteSubnet)
-
+		var subjEgress apicapi.ApicObject
+		portRemoteSubs := make(map[string]*portRemoteSubnet)
+		if ptypeset[v1net.PolicyTypeEgress] {
+			subjEgress = apicapi.NewHostprotSubj(hpp.GetDn(), "networkpolicy-egress")
 			for i, egress := range np.Spec.Egress {
 				resolved := cont.resolveNetPolPeersAndPorts("egress",
 					egress.To, egress.Ports, peerPods, peerNs, np, logger)
@@ -2372,21 +2239,25 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 				for idx := range egress.Ports {
 					port := egress.Ports[idx]
 					portkey := portKey(&port)
-					updatePortRemoteSubnets(portRemoteSubs, portkey, &port, subnetMap,
-						port.Port != nil && port.Port.Type == intstr.Int)
+					updatePortRemoteSubnets(portRemoteSubs, portkey, &port, subnetMap)
 				}
 				if len(egress.Ports) == 0 {
-					updatePortRemoteSubnets(portRemoteSubs, "", nil, subnetMap,
-						false)
+					updatePortRemoteSubnets(portRemoteSubs, "", nil, subnetMap)
 				}
 			}
+		}
 
-			cont.buildServiceAugment(subjEgress, nil, portRemoteSubs, logger)
+		cont.serviceAugmentMutex.Lock()
+		if ptypeset[v1net.PolicyTypeEgress] {
+			augmentedServiceKeys, retry = cont.buildServiceAugment(subjEgress, nil, portRemoteSubs, logger)
 			hpp.AddChild(subjEgress)
 		}
 		if cont.config.HppOptimization {
-			cont.addToHppOptCache(labelKey, key, apicapi.ApicSlice{hpp})
+			cont.addToHppOptCache(labelKey, key, apicapi.ApicSlice{hpp}, augmentedServiceKeys)
+		} else {
+			cont.updateLegacyServiceAugment(key, augmentedServiceKeys)
 		}
+		cont.serviceAugmentMutex.Unlock()
 		cont.apicConn.WriteApicObjects(labelKey, apicapi.ApicSlice{hpp})
 	} else {
 		var hppACIName string
@@ -2413,7 +2284,7 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 		var rics = make(map[string]bool)
 
 		// Generate ingress policies
-		if np.Spec.PolicyTypes == nil || ptypeset[v1net.PolicyTypeIngress] {
+		if ptypeset[v1net.PolicyTypeIngress] {
 			subjIngress := &hppv1.HostprotSubj{
 				Name:         "networkpolicy-ingress",
 				HostprotRule: []hppv1.HostprotRule{},
@@ -2430,13 +2301,13 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 			hpp.Spec.HostprotSubj = append(hpp.Spec.HostprotSubj, *subjIngress)
 		}
 
-		if np.Spec.PolicyTypes == nil || ptypeset[v1net.PolicyTypeEgress] {
-			subjEgress := &hppv1.HostprotSubj{
+		var subjEgress *hppv1.HostprotSubj
+		portRemoteSubs := make(map[string]*portRemoteSubnet)
+		if ptypeset[v1net.PolicyTypeEgress] {
+			subjEgress = &hppv1.HostprotSubj{
 				Name:         "networkpolicy-egress",
 				HostprotRule: []hppv1.HostprotRule{},
 			}
-
-			portRemoteSubs := make(map[string]*portRemoteSubnet)
 
 			for _, egress := range np.Spec.Egress {
 				resolved := cont.resolveNetPolPeersAndPorts("egress",
@@ -2452,28 +2323,105 @@ func (cont *AciController) handleNetPolUpdate(np *v1net.NetworkPolicy) bool {
 				for idx := range egress.Ports {
 					port := egress.Ports[idx]
 					portkey := portKey(&port)
-					updatePortRemoteSubnets(portRemoteSubs, portkey, &port, subnetMap,
-						port.Port != nil && port.Port.Type == intstr.Int)
+					updatePortRemoteSubnets(portRemoteSubs, portkey, &port, subnetMap)
 				}
 				if len(egress.Ports) == 0 {
-					updatePortRemoteSubnets(portRemoteSubs, "", nil, subnetMap,
-						false)
+					updatePortRemoteSubnets(portRemoteSubs, "", nil, subnetMap)
 				}
 			}
+		}
 
-			cont.buildServiceAugment(nil, subjEgress, portRemoteSubs, logger)
+		cont.serviceAugmentMutex.Lock()
+		if ptypeset[v1net.PolicyTypeEgress] {
+			augmentedServiceKeys, retry = cont.buildServiceAugment(nil, subjEgress, portRemoteSubs, logger)
 			subjEgress.HostprotRule = canonicalizeHppRules(subjEgress.HostprotRule, logger)
 			hpp.Spec.HostprotSubj = append(hpp.Spec.HostprotSubj, *subjEgress)
 		}
 
-		cont.addToHppDirCache(hppName, key, hpp, rics)
+		cont.addToHppDirCache(hppName, key, hpp, rics, augmentedServiceKeys)
+		cont.serviceAugmentMutex.Unlock()
 		cont.queueHppUpdateByKey(hppName)
 	}
-	return false
+	return retry
 }
 
-func (cont *AciController) addToHppOptCache(labelKey, key string, hpp apicapi.ApicSlice) {
+// replaceServiceAugmentRefs updates the Service-to-render index. The caller
+// holds indexMutex for APIC references or hppMutex for direct references.
+func replaceServiceAugmentRefs(refs *map[string]map[string]bool, renderKey string, oldServiceKeys, newServiceKeys map[string]bool) {
+	for serviceKey := range oldServiceKeys {
+		if newServiceKeys[serviceKey] {
+			continue
+		}
+		renders := (*refs)[serviceKey]
+		delete(renders, renderKey)
+		if len(renders) == 0 {
+			delete(*refs, serviceKey)
+		}
+	}
+	for serviceKey := range newServiceKeys {
+		if oldServiceKeys[serviceKey] {
+			continue
+		}
+		if *refs == nil {
+			*refs = make(map[string]map[string]bool)
+		}
+		if (*refs)[serviceKey] == nil {
+			(*refs)[serviceKey] = make(map[string]bool)
+		}
+		(*refs)[serviceKey][renderKey] = true
+	}
+}
+
+// serviceAugmentConsumers returns the policy keys recorded against the given
+// Services, expanding shared HPP references to all their policy owners.
+func (cont *AciController) serviceAugmentConsumers(serviceKeys map[string]bool) map[string]bool {
+	policyKeys := make(map[string]bool)
+	if cont.config.EnableHppDirect {
+		cont.hppMutex.Lock()
+		for serviceKey := range serviceKeys {
+			for hppName := range cont.serviceAugmentDirectRefs[serviceKey] {
+				for _, npKey := range cont.hppDirRef[hppName].Npkeys {
+					policyKeys[npKey] = true
+				}
+			}
+		}
+		cont.hppMutex.Unlock()
+		return policyKeys
+	}
 	cont.indexMutex.Lock()
+	for serviceKey := range serviceKeys {
+		for renderKey := range cont.serviceAugmentApicRefs[serviceKey] {
+			if cont.config.HppOptimization {
+				for _, npKey := range cont.hppOptRef[renderKey].Npkeys {
+					policyKeys[npKey] = true
+				}
+			} else {
+				policyKeys[renderKey] = true
+			}
+		}
+	}
+	cont.indexMutex.Unlock()
+	return policyKeys
+}
+
+// updateLegacyServiceAugment records the Services permitted by a legacy HPP.
+func (cont *AciController) updateLegacyServiceAugment(key string, serviceKeys map[string]bool) {
+	cont.indexMutex.Lock()
+	defer cont.indexMutex.Unlock()
+	replaceServiceAugmentRefs(&cont.serviceAugmentApicRefs, key, cont.serviceAugmentLegacy[key], serviceKeys)
+	if len(serviceKeys) == 0 {
+		delete(cont.serviceAugmentLegacy, key)
+	} else {
+		if cont.serviceAugmentLegacy == nil {
+			cont.serviceAugmentLegacy = make(map[string]map[string]bool)
+		}
+		cont.serviceAugmentLegacy[key] = serviceKeys
+	}
+}
+
+func (cont *AciController) addToHppOptCache(labelKey, key string, hpp apicapi.ApicSlice, serviceKeys map[string]bool) {
+	cont.indexMutex.Lock()
+	defer cont.indexMutex.Unlock()
 	ref, ok := cont.hppOptRef[labelKey]
 	if ok {
 		var found bool
@@ -2487,20 +2435,21 @@ func (cont *AciController) addToHppOptCache(labelKey, key string, hpp apicapi.Ap
 			ref.RefCount++
 			ref.Npkeys = append(ref.Npkeys, key)
 		}
-		ref.HppObj = hpp
-		cont.hppOptRef[labelKey] = ref
 	} else {
-		cont.hppOptRef[labelKey] = hppOptReference{
+		ref = hppOptReference{
 			RefCount: 1,
 			Npkeys:   []string{key},
-			HppObj:   hpp,
 		}
 	}
-	cont.indexMutex.Unlock()
+	ref.HppObj = hpp
+	replaceServiceAugmentRefs(&cont.serviceAugmentApicRefs, labelKey, ref.ServiceKeys, serviceKeys)
+	ref.ServiceKeys = serviceKeys
+	cont.hppOptRef[labelKey] = ref
 }
 
-func (cont *AciController) addToHppDirCache(hppName, key string, hppcr *hppv1.HostprotPol, newRicNames map[string]bool) {
+func (cont *AciController) addToHppDirCache(hppName, key string, hppcr *hppv1.HostprotPol, newRicNames, serviceKeys map[string]bool) {
 	cont.hppMutex.Lock()
+	defer cont.hppMutex.Unlock()
 	ref, ok := cont.hppDirRef[hppName]
 	if ok {
 		pos, found := slices.BinarySearch(ref.Npkeys, key)
@@ -2541,8 +2490,9 @@ func (cont *AciController) addToHppDirCache(hppName, key string, hppcr *hppv1.Ho
 	}
 	ref.RicNames = newRicNames
 
+	replaceServiceAugmentRefs(&cont.serviceAugmentDirectRefs, hppName, ref.ServiceKeys, serviceKeys)
+	ref.ServiceKeys = serviceKeys
 	cont.hppDirRef[hppName] = ref
-	cont.hppMutex.Unlock()
 }
 
 func (cont *AciController) removeFromHppDirCache(np *v1net.NetworkPolicy, key string) (string, bool) {
@@ -2579,6 +2529,7 @@ func (cont *AciController) removeFromHppDirCache(np *v1net.NetworkPolicy, key st
 					}
 				}
 			}
+			replaceServiceAugmentRefs(&cont.serviceAugmentDirectRefs, hppName, ref.ServiceKeys, nil)
 			delete(cont.hppDirRef, hppName)
 			noRef = true
 			// Desired state gone — reconcile to delete the HPP CR.
@@ -2611,6 +2562,7 @@ func (cont *AciController) removeFromHppOptCache(np *v1net.NetworkPolicy, key st
 		if ref.RefCount > 0 {
 			cont.hppOptRef[labelKey] = ref
 		} else {
+			replaceServiceAugmentRefs(&cont.serviceAugmentApicRefs, labelKey, ref.ServiceKeys, nil)
 			delete(cont.hppOptRef, labelKey)
 			noRef = true
 		}
@@ -2624,11 +2576,117 @@ func getNetworkPolicyEgressIpBlocks(np *v1net.NetworkPolicy) map[string]bool {
 	for _, egress := range np.Spec.Egress {
 		for _, to := range egress.To {
 			if to.IPBlock != nil && to.IPBlock.CIDR != "" {
-				subnets[to.IPBlock.CIDR] = true
+				cidr := to.IPBlock.CIDR
+				// Diff equivalent spellings as one prefix, preserving the IP family.
+				if prefix, err := netip.ParsePrefix(cidr); err == nil {
+					cidr = prefix.Masked().String()
+				} else if _, network, err := net.ParseCIDR(cidr); err == nil {
+					// The index parser also accepts legacy lengths like /024.
+					addr, _ := netip.AddrFromSlice(network.IP)
+					bits, _ := network.Mask.Size()
+					cidr = netip.PrefixFrom(addr, bits).String()
+				}
+				subnets[cidr] = true
 			}
 		}
 	}
 	return subnets
+}
+
+// updateServicePolicyRegistrationLocked tracks egress named-port policies and
+// policies that can augment Services without peer matches. The caller holds
+// indexMutex.
+func (cont *AciController) updateServicePolicyRegistrationLocked(key string, np *v1net.NetworkPolicy) {
+	if np == nil || !isNamedPortPresenInNp(np) {
+		delete(cont.nmPortNp, key)
+	} else {
+		cont.nmPortNp[key] = true
+	}
+	delete(cont.byPortEgressPolicies, key)
+	if np == nil {
+		return
+	}
+	for _, rule := range np.Spec.Egress {
+		byPort := len(rule.To) == 0
+		for _, peer := range rule.To {
+			if peer.IPBlock != nil {
+				if cidr := parseCIDR(peer.IPBlock.CIDR); cidr != nil && cidr.String() == "0.0.0.0/0" {
+					byPort = true
+				}
+			}
+		}
+		if !byPort {
+			continue
+		}
+		for _, port := range rule.Ports {
+			if port.Port != nil {
+				if cont.byPortEgressPolicies == nil {
+					cont.byPortEgressPolicies = make(map[string]bool)
+				}
+				cont.byPortEgressPolicies[key] = true
+				return
+			}
+		}
+	}
+}
+
+// servicePolicyCandidateKeys finds potential consumers from representative
+// Pod and IP matches. With discoverByPort set, it includes the by-port policy set.
+func (cont *AciController) servicePolicyCandidateKeys(changes []servicePolicyChange, discoverByPort bool) map[string]bool {
+	representativeIPs, representativePodKeys := changes[0].representativeIPs, changes[0].representativePodKeys
+	for _, change := range changes[1:] {
+		maps.Copy(representativeIPs, change.representativeIPs)
+		maps.Copy(representativePodKeys, change.representativePodKeys)
+	}
+	cont.indexMutex.Lock()
+	policyKeys := make(map[string]bool)
+	if discoverByPort {
+		maps.Copy(policyKeys, cont.byPortEgressPolicies)
+	}
+	for address := range representativeIPs {
+		ip := net.ParseIP(address)
+		if ip == nil || cont.netPolSubnetIndex == nil {
+			continue
+		}
+		entries, err := cont.netPolSubnetIndex.ContainingNetworks(ip)
+		if err != nil {
+			cont.log.WithError(err).WithField("backendIP", address).
+				Error("Could not look up Service backend policy consumers")
+			continue
+		}
+		for _, entry := range entries {
+			maps.Copy(policyKeys, entry.(*ipIndexEntry).keys)
+		}
+	}
+	cont.indexMutex.Unlock()
+	if cont.netPolEgressPods != nil {
+		for podKey := range representativePodKeys {
+			for _, policyKey := range cont.netPolEgressPods.GetObjForPod(podKey) {
+				policyKeys[policyKey] = true
+			}
+		}
+	}
+	return policyKeys
+}
+
+// queueServicePolicyConsumers queues candidates for first permits and prior
+// consumers for changes to existing permits.
+func (cont *AciController) queueServicePolicyConsumers(changes []servicePolicyChange, discoverByPort bool) {
+	if len(changes) == 0 || cont.isCNOEnabled() || cont.config.DisableHppRendering {
+		return
+	}
+	policyKeys := cont.servicePolicyCandidateKeys(changes, discoverByPort)
+	affectedServiceKeys := make(map[string]bool, len(changes))
+	for _, change := range changes {
+		affectedServiceKeys[change.serviceKey] = true
+	}
+	cont.serviceAugmentMutex.Lock()
+	renderedPolicyKeys := cont.serviceAugmentConsumers(affectedServiceKeys)
+	cont.serviceAugmentMutex.Unlock()
+	maps.Copy(policyKeys, renderedPolicyKeys)
+	for policyKey := range policyKeys {
+		cont.queueNetPolUpdateByKey(policyKey)
+	}
 }
 
 func (cont *AciController) networkPolicyAdded(obj interface{}) {
@@ -2649,11 +2707,7 @@ func (cont *AciController) networkPolicyAdded(obj interface{}) {
 	subnets := getNetworkPolicyEgressIpBlocks(np)
 	cont.updateIpIndex(cont.netPolSubnetIndex, nil, subnets, npkey)
 
-	ports := cont.getNetPolTargetPorts(np)
-	cont.updateTargetPortIndex(false, npkey, nil, ports)
-	if isNamedPortPresenInNp(np) {
-		cont.nmPortNp[npkey] = true
-	}
+	cont.updateServicePolicyRegistrationLocked(npkey, np)
 	cont.indexMutex.Unlock()
 	cont.queueNetPolUpdateByKey(npkey)
 }
@@ -2685,9 +2739,7 @@ func (cont *AciController) networkPolicyChanged(oldobj interface{},
 	newSubnets := getNetworkPolicyEgressIpBlocks(newnp)
 	cont.updateIpIndex(cont.netPolSubnetIndex, oldSubnets, newSubnets, npkey)
 
-	oldPorts := cont.getNetPolTargetPorts(oldnp)
-	newPorts := cont.getNetPolTargetPorts(newnp)
-	cont.updateTargetPortIndex(false, npkey, oldPorts, newPorts)
+	cont.updateServicePolicyRegistrationLocked(npkey, newnp)
 	cont.indexMutex.Unlock()
 
 	if !reflect.DeepEqual(oldnp.Spec.PodSelector, newnp.Spec.PodSelector) {
@@ -2742,11 +2794,9 @@ func (cont *AciController) networkPolicyDeleted(obj interface{}) {
 	subnets := getNetworkPolicyEgressIpBlocks(np)
 	cont.updateIpIndex(cont.netPolSubnetIndex, subnets, nil, npkey)
 
-	ports := cont.getNetPolTargetPorts(np)
-	cont.updateTargetPortIndex(false, npkey, ports, nil)
-	if isNamedPortPresenInNp(np) {
-		delete(cont.nmPortNp, npkey)
-	}
+	cont.updateServicePolicyRegistrationLocked(npkey, nil)
+	replaceServiceAugmentRefs(&cont.serviceAugmentApicRefs, npkey, cont.serviceAugmentLegacy[npkey], nil)
+	delete(cont.serviceAugmentLegacy, npkey)
 	cont.indexMutex.Unlock()
 
 	cont.netPolPods.DeleteSelectorObj(obj)
@@ -2767,108 +2817,148 @@ func (cont *AciController) networkPolicyDeleted(obj interface{}) {
 	}
 }
 
+// SetNpServiceAugmentForService checks the port and peer constraints against all
+// live backends for each candidate Service port. It reports whether it added a
+// frontend permit and whether the policy should retry.
 func (seps *serviceEndpointSlice) SetNpServiceAugmentForService(servicekey string, service *v1.Service,
 	prs *portRemoteSubnet, portAugments map[string]*portServiceAugment,
-	subnetIndex cidranger.Ranger, logger *logrus.Entry) {
+	subnetIndex cidranger.Ranger, logger *logrus.Entry) (bool, bool) {
 	cont := seps.cont
-	npTargetPortsMap := cont.getPortNums(prs.port)
-
-	// Helper function to check if a numeric port matches the NetworkPolicy port spec
-	checkNumericPortMatchesNetpol := func(port int) bool {
-		if prs.port.EndPort != nil {
-			// Port range matching: port must be within [Port, EndPort]
-			return port >= prs.port.Port.IntValue() && port <= int(*prs.port.EndPort)
-		}
-		// Single port matching: check if port is in the target ports map
-		// and was registered by this service
-		svcKeys, ok := npTargetPortsMap[port]
-		if !ok {
-			return false
-		}
-		return svcKeys == nil || svcKeys[servicekey]
-	}
-
-	label := map[string]string{discovery.LabelServiceName: service.ObjectMeta.Name}
-	selector := labels.SelectorFromSet(label)
-
-	endpointSliceList, err := cont.endpointSliceIndexer.ByIndex("namespace", service.ObjectMeta.Namespace)
+	endpointSliceList, err := cont.endpointSliceIndexer.ByIndex(endpointSliceServiceIndex, servicekey)
 	if err != nil {
-		logger.Error("Could not list endpoint slices: ", err)
-		return
+		logger.WithError(err).WithField("service", servicekey).Error("Could not list EndpointSlices")
+		return false, false
 	}
+
+	var policyProtocol v1.Protocol
+	if prs.port != nil {
+		policyProtocol = normalizedServiceProtocol(prs.port.Protocol)
+	}
+	hasPort := prs.port != nil && prs.port.Port != nil
+	named := hasPort && prs.port.Port.Type == intstr.String
+	var startPort, endPort int
+	var namedPortSlicesByServicePort map[portNameProtocol]map[int]map[string]bool
+	if named {
+		// Copy the slice keys contributing the requested Pod port name so the
+		// live slice and backend address checks can run without the index lock.
+		namedPortSlicesByServicePort = make(map[portNameProtocol]map[int]map[string]bool)
+		podPortName := prs.port.Port.String()
+		cont.indexMutex.Lock()
+		for portKey, indexedPort := range cont.namedPortServiceIndex[servicekey].ports {
+			if portKey.protocol != policyProtocol {
+				continue
+			}
+			sliceKeysByPortNumber := indexedPort.sliceKeysByPodPortName[podPortName]
+			if len(sliceKeysByPortNumber) == 0 {
+				continue
+			}
+			sliceKeysByResolvedPort := make(map[int]map[string]bool, len(sliceKeysByPortNumber))
+			for resolvedPortNumber, sliceKeys := range sliceKeysByPortNumber {
+				sliceKeysByResolvedPort[resolvedPortNumber] = maps.Clone(sliceKeys)
+			}
+			namedPortSlicesByServicePort[portKey] = sliceKeysByResolvedPort
+		}
+		cont.indexMutex.Unlock()
+	} else if hasPort {
+		startPort, endPort = servicePolicyPortBounds(prs.port)
+	}
+
+	// A slice's endpoints are shared by all its ports. Reuse the peer check
+	// across ports within this subnet set.
+	var peerMatches map[*discovery.EndpointSlice]bool
+	if len(service.Spec.Ports) > 1 {
+		peerMatches = make(map[*discovery.EndpointSlice]bool)
+	}
+	var frontendIPs map[string]bool
+	addedFrontendPermit := false
+	retry := false
 	for _, svcPort := range service.Spec.Ports {
-		incomplete := false
+		backendRejected := false
 		hasValidatedSlice := false
-		if prs.port != nil &&
-			(svcPort.Protocol != *prs.port.Protocol) {
-			// egress rule does not match service target port
+		protocol := normalizedServiceProtocol(&svcPort.Protocol)
+		if prs.port != nil && policyProtocol != protocol {
 			continue
 		}
-		// Match any port if no port is specified in the np
-		portMatched := prs.port == nil || prs.port.Port == nil
-
-		if !portMatched {
-			if svcPort.TargetPort.Type == intstr.String {
-				if prs.port.Port.Type == intstr.String {
-					if prs.port.Port.String() != svcPort.TargetPort.String() {
-						continue
-					}
-					portMatched = true
-				}
-			} else {
-				if !checkNumericPortMatchesNetpol(svcPort.TargetPort.IntValue()) {
-					continue
-				}
-				portMatched = true
-			}
+		servicePortKey := portNameProtocol{svcPort.Name, protocol}
+		sliceKeysByPortNumber := namedPortSlicesByServicePort[servicePortKey]
+		if named && len(sliceKeysByPortNumber) == 0 {
+			continue
 		}
 
-		for _, endpointSliceobj := range endpointSliceList {
-			endpointSlices := endpointSliceobj.(*discovery.EndpointSlice)
-			if !selector.Matches(labels.Set(endpointSlices.Labels)) {
+		for _, sliceObj := range endpointSliceList {
+			endpointSlice := sliceObj.(*discovery.EndpointSlice)
+			if len(endpointSlice.Endpoints) == 0 {
 				continue
 			}
 
-			var foundEpPort *discovery.EndpointPort
-			for ix := range endpointSlices.Ports {
-				if endpointSlices.Ports[ix].Name != nil && *endpointSlices.Ports[ix].Name == svcPort.Name ||
-					(len(service.Spec.Ports) == 1 &&
-						endpointSlices.Ports[ix].Name != nil && *endpointSlices.Ports[ix].Name == "") {
-					foundEpPort = &endpointSlices.Ports[ix]
-					cont.log.Debug("Found EpPort: ", foundEpPort)
-					break
+			var matchedSlicePort *discovery.EndpointPort
+			for ix := range endpointSlice.Ports {
+				slicePort := &endpointSlice.Ports[ix]
+				slicePortName := ""
+				if slicePort.Name != nil {
+					slicePortName = *slicePort.Name
 				}
+				if slicePortName != svcPort.Name || normalizedServiceProtocol(slicePort.Protocol) != protocol ||
+					slicePort.Port == nil || *slicePort.Port < 1 || *slicePort.Port > 65535 {
+					continue
+				}
+				matchedSlicePort = slicePort
+				break
 			}
-
-			if foundEpPort == nil {
+			if matchedSlicePort == nil {
 				continue
 			}
-			if !portMatched && (foundEpPort.Port == nil || !checkNumericPortMatchesNetpol(int(*foundEpPort.Port))) {
-				incomplete = true
+			resolvedPortNumber := int(*matchedSlicePort.Port)
+			sliceKey := endpointSlice.Namespace + "/" + endpointSlice.Name
+			if !retry {
+				// A live slice can affect this permit and disappear before the
+				// worker publishes its contribution. Retry so its removal is observed.
+				cont.indexMutex.Lock()
+				publishedPort := cont.namedPortServiceIndex[servicekey].ports[servicePortKey]
+				retry = publishedPort == nil || publishedPort.resolvedPortBySlice[sliceKey] != resolvedPortNumber
+				cont.indexMutex.Unlock()
+			}
+			if named {
+				backendRejected = !sliceKeysByPortNumber[resolvedPortNumber][sliceKey]
+			} else if hasPort {
+				backendRejected = resolvedPortNumber < startPort || resolvedPortNumber > endPort
+			}
+			if backendRejected {
 				break
 			}
 			// @FIXME for non ready address
-			for _, endpoint := range endpointSlices.Endpoints {
-				incomplete = incomplete || !checkEndpointslices(subnetIndex, endpoint.Addresses)
+			matches, checked := peerMatches[endpointSlice]
+			if !checked {
+				matches = checkEndpointslices(subnetIndex, endpointSlice.Endpoints)
+				if peerMatches != nil {
+					peerMatches[endpointSlice] = matches
+				}
 			}
-			if incomplete {
+			if !matches {
+				backendRejected = true
 				break
 			}
 			hasValidatedSlice = true
 		}
-		if !incomplete && hasValidatedSlice {
-			proto := portProto(&svcPort.Protocol)
-			port := strconv.Itoa(int(svcPort.Port))
-			cont.log.Debug("updateServiceAugmentForService: ", service)
-			updateServiceAugmentForService(portAugments,
-				proto, port, service)
+		if !backendRejected && hasValidatedSlice {
+			if frontendIPs == nil {
+				frontendIPs = servicePolicyFrontendIPs(service)
+				if len(frontendIPs) == 0 {
+					break
+				}
+			}
+			proto := portProto(&protocol)
+			frontendPort := strconv.Itoa(int(svcPort.Port))
+			updateServiceAugment(portAugments, proto, frontendPort, frontendIPs)
+			addedFrontendPermit = true
 			logger.WithFields(logrus.Fields{
 				"proto":   proto,
-				"port":    port,
+				"port":    frontendPort,
 				"service": servicekey,
 			}).Debug("Allowing egress for service by subnet match")
 		}
 	}
+	return addedFrontendPermit, retry
 }
 
 func isNamedPortPresenInNp(np *v1net.NetworkPolicy) bool {
@@ -2901,7 +2991,10 @@ func (cont *AciController) checkPodNmpMatchesNp(npkey, podkey string) bool {
 	if !exists || podobj == nil {
 		return false
 	}
-	pod := podobj.(*v1.Pod)
+	return cont.podMatchesEgressNamedPort(npkey, podobj.(*v1.Pod))
+}
+
+func (cont *AciController) podMatchesEgressNamedPort(npkey string, pod *v1.Pod) bool {
 	npobj, npexists, nperr := cont.networkPolicyIndexer.GetByKey(npkey)
 	if npexists && nperr == nil && npobj != nil {
 		np := npobj.(*v1net.NetworkPolicy)

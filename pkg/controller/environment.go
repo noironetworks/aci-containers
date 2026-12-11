@@ -249,8 +249,8 @@ func (env *K8sEnvironment) Init(cont *AciController) error {
 		cont.initNetPolPodIndex()
 		cont.initErspanPolPodIndex()
 		cont.endpointsIpIndex = cidranger.NewPCTrieRanger()
-		cont.targetPortIndex = make(map[string]*portIndexEntry)
-		cont.namedPortServiceIndex = make(map[string]*namedPortServiceIndexEntry)
+		cont.targetPortIndex = make(map[string]targetSourcesByService)
+		cont.namedPortServiceIndex = make(map[string]namedPortServiceIndexEntry)
 		cont.netPolSubnetIndex = cidranger.NewPCTrieRanger()
 	}
 	return nil
@@ -299,6 +299,9 @@ func (env *K8sEnvironment) PrepareRun(stopCh <-chan struct{}) error {
 	cont.log.Info("Pod cache sync successful")
 	if !cont.isCNOEnabled() {
 		cont.serviceEndPoints.Run(stopCh)
+		if !cont.config.DisableHppRendering {
+			go cont.processReconcileQueue(cont.endpointSlicePolicyQueue, cont.reconcileEndpointSlicePolicy, stopCh)
+		}
 		go cont.serviceInformer.Run(stopCh)
 		go cont.processQueue(cont.serviceQueue, cont.serviceIndexer,
 			func(obj interface{}) bool {

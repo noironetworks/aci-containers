@@ -17,9 +17,11 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +47,8 @@ const DefaultServiceContractScope = "context"
 // Default service ext subnet scope - enable shared security
 const DefaultServiceExtSubNetShared = false
 
+const endpointSliceServiceIndex = "service"
+
 func (cont *AciController) initEndpointSliceInformerFromClient(
 	kubeClient kubernetes.Interface) {
 	cont.initEndpointSliceInformerBase(
@@ -67,7 +71,16 @@ func (cont *AciController) initEndpointSliceInformerBase(listWatch *cache.ListWa
 				cont.endpointSliceDeleted(obj)
 			},
 		},
-		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+		cache.Indexers{
+			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+			endpointSliceServiceIndex: func(obj interface{}) ([]string, error) {
+				key, valid := getServiceKey(obj.(*discovery.EndpointSlice))
+				if !valid {
+					return nil, nil
+				}
+				return []string{key}, nil
+			},
+		},
 	)
 }
 
@@ -103,49 +116,6 @@ func serviceLogger(log *logrus.Logger, as *v1.Service) *logrus.Entry {
 		"name":      as.ObjectMeta.Name,
 		"type":      as.Spec.Type,
 	})
-}
-
-func (cont *AciController) queueIPNetPolUpdates(ips map[string]bool) {
-	for ipStr := range ips {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			continue
-		}
-		entries, err := cont.netPolSubnetIndex.ContainingNetworks(ip)
-		if err != nil {
-			cont.log.Error("Corrupted network policy IP index, err: ", err)
-			return
-		}
-		for _, entry := range entries {
-			for npkey := range entry.(*ipIndexEntry).keys {
-				cont.queueNetPolUpdateByKey(npkey)
-			}
-		}
-	}
-}
-
-func (cont *AciController) queuePortNetPolUpdates(ports map[string]targetPort) {
-	for portkey := range ports {
-		entry := cont.targetPortIndex[portkey]
-		if entry == nil {
-			continue
-		}
-		for npkey := range entry.networkPolicyKeys {
-			cont.queueNetPolUpdateByKey(npkey)
-		}
-	}
-}
-
-func (cont *AciController) queueMatchingNamedNp(served map[string]bool, podkey string) {
-	cont.indexMutex.Lock()
-	for npkey := range cont.nmPortNp {
-		if _, ok := served[npkey]; !ok {
-			if cont.checkPodNmpMatchesNp(npkey, podkey) {
-				cont.queueNetPolUpdateByKey(npkey)
-			}
-		}
-	}
-	cont.indexMutex.Unlock()
 }
 
 func (cont *AciController) returnServiceIps(ips []net.IP) {
@@ -2137,6 +2107,9 @@ func (cont *AciController) handleServiceUpdate(service *v1.Service) bool {
 	isLoadBalancer := service.Spec.Type == v1.ServiceTypeLoadBalancer
 	if isLoadBalancer {
 		if *cont.config.AllocateServiceIps {
+			// Take a deep copy so as not to directly update the informer cache object.
+			// Preserves the old status in the informer cache for the watch update.
+			service = service.DeepCopy()
 			requeue = cont.allocateServiceIps(servicekey, service)
 		}
 		// Check if any existing SNAT policy (with no explicit SnatIp)
@@ -2203,50 +2176,282 @@ func (cont *AciController) queueNodeInfoForServiceBackedPolicies(namespace strin
 	}
 }
 
-func (cont *AciController) processServiceTargetPorts(service *v1.Service, svcKey string, old bool) map[string]targetPort {
-	ports := make(map[string]targetPort)
-	for _, port := range service.Spec.Ports {
-		var key string
-		portnums := make(map[int]map[string]bool)
+func normalizedServiceProtocol(protocol *v1.Protocol) v1.Protocol {
+	if protocol == nil || *protocol == "" {
+		return v1.ProtocolTCP
+	}
+	return *protocol
+}
 
-		if port.TargetPort.Type == intstr.String {
-			entry, exists := cont.namedPortServiceIndex[svcKey]
-			if !old {
-				if !exists {
-					cont.log.Debugf("Creating named port index for service: %s, port: %s", svcKey, port.Name)
-					newEntry := make(namedPortServiceIndexEntry)
-					entry = &newEntry
-				}
-				(*entry)[port.Name] = &namedPortServiceIndexPort{
-					targetPortName: port.TargetPort.String(),
-					resolvedPorts:  make(map[int]bool),
-				}
-				cont.namedPortServiceIndex[svcKey] = entry
-			} else if exists {
-				delete(*entry, port.Name)
-				cont.log.Debugf("Removed named port index for service: %s port: %s, entry: %v", svcKey, port.Name, entry)
-				if len(*entry) == 0 {
-					delete(cont.namedPortServiceIndex, svcKey)
-				} else {
-					cont.namedPortServiceIndex[svcKey] = entry
-				}
-			}
-			key = portProto(&port.Protocol) + "-name-" + port.TargetPort.String()
-		} else {
-			portNum := port.TargetPort.IntValue()
-			if portNum <= 0 {
-				portNum = int(port.Port)
-			}
-			key = portProto(&port.Protocol) + "-num-" + strconv.Itoa(portNum)
-			portnums[portNum] = map[string]bool{svcKey: true}
-		}
+func servicePolicyTargetPort(port v1.ServicePort) intstr.IntOrString {
+	if port.TargetPort.Type == intstr.Int && port.TargetPort.IntValue() == 0 {
+		return intstr.FromInt32(port.Port)
+	}
+	return port.TargetPort
+}
 
-		ports[key] = targetPort{
-			proto:          port.Protocol,
-			portServiceMap: portnums,
+func recordServicePolicyNumericTarget(targetKeys map[string]struct{}, protocol v1.Protocol, target intstr.IntOrString) {
+	if target.Type == intstr.Int && target.IntVal > 0 {
+		targetKeys[string(protocol)+"-num-"+strconv.Itoa(int(target.IntVal))] = struct{}{}
+	}
+}
+
+func servicePolicyFrontendIPs(service *v1.Service) map[string]bool {
+	ips := make(map[string]bool)
+	clusterIPs := service.Spec.ClusterIPs
+	if len(clusterIPs) == 0 {
+		clusterIPs = []string{service.Spec.ClusterIP}
+	}
+	for _, ip := range clusterIPs {
+		if parsed := net.ParseIP(ip); parsed != nil {
+			ips[parsed.String()] = true
 		}
 	}
-	return ports
+	for _, ingress := range service.Status.LoadBalancer.Ingress {
+		if ip := net.ParseIP(ingress.IP); ip != nil {
+			ips[ip.String()] = true
+		}
+	}
+	return ips
+}
+
+func servicePolicyDeclaredTargets(service *v1.Service) (map[string]struct{}, bool) {
+	if service == nil {
+		return nil, false
+	}
+	targetKeys := make(map[string]struct{})
+	hasNamedTarget := false
+	for _, port := range service.Spec.Ports {
+		target := servicePolicyTargetPort(port)
+		hasNamedTarget = hasNamedTarget || target.Type == intstr.String
+		recordServicePolicyNumericTarget(targetKeys, normalizedServiceProtocol(&port.Protocol), target)
+	}
+	return targetKeys, hasNamedTarget
+}
+
+func (cont *AciController) addServicePolicyDeclarations(serviceKey string, service *v1.Service) {
+	if cont.isCNOEnabled() || cont.config.DisableHppRendering {
+		return
+	}
+	targetKeys, hasNamedTarget := servicePolicyDeclaredTargets(service)
+	cont.indexMutex.Lock()
+	cont.updateServicePolicyTargetsLocked(serviceKey, nil, targetKeys, hasNamedTarget)
+	cont.indexMutex.Unlock()
+}
+
+func (cont *AciController) deleteServicePolicyDeclarations(serviceKey string, service *v1.Service) {
+	if cont.isCNOEnabled() || cont.config.DisableHppRendering {
+		return
+	}
+	targetKeys, _ := servicePolicyDeclaredTargets(service)
+	cont.indexMutex.Lock()
+	if service == nil {
+		// A delete tombstone can carry an older Service than we indexed.
+		for targetKey, sourcesByService := range cont.targetPortIndex {
+			if sourcesByService[serviceKey]&targetPortFromService != 0 {
+				cont.removeServicePolicyTargetLocked(serviceKey, targetKey, targetPortFromService)
+			}
+		}
+	}
+	cont.updateServicePolicyTargetsLocked(serviceKey, targetKeys, nil, false)
+	cont.indexMutex.Unlock()
+}
+
+type servicePortChanges struct {
+	notifyConsumers bool
+	discoverByPort  bool
+	discoverPeers   bool
+}
+
+// updateServicePolicyPorts applies the target delta and reports how a port
+// change should notify policies.
+func (cont *AciController) updateServicePolicyPorts(serviceKey string, oldPorts, newPorts []v1.ServicePort) servicePortChanges {
+	if cont.isCNOEnabled() || cont.config.DisableHppRendering {
+		return servicePortChanges{}
+	}
+
+	type portValues struct {
+		target   intstr.IntOrString
+		frontend int32
+	}
+	oldPortValues := make(map[portNameProtocol]portValues, len(oldPorts))
+	oldTargetKeys := make(map[string]struct{})
+	for _, port := range oldPorts {
+		key := portNameProtocol{port.Name, normalizedServiceProtocol(&port.Protocol)}
+		target := servicePolicyTargetPort(port)
+		oldPortValues[key] = portValues{target, port.Port}
+		recordServicePolicyNumericTarget(oldTargetKeys, key.protocol, target)
+	}
+
+	portCountChanged := len(oldPorts) != len(newPorts)
+	// Removing a port can leave an existing permit to withdraw.
+	change := servicePortChanges{notifyConsumers: portCountChanged}
+	newTargetKeys := make(map[string]struct{})
+	hasNamedTarget := false
+	for _, port := range newPorts {
+		key := portNameProtocol{port.Name, normalizedServiceProtocol(&port.Protocol)}
+		target := servicePolicyTargetPort(port)
+		oldPort, exists := oldPortValues[key]
+		// Peer checks join Service and slice ports by name and protocol, then
+		// use the backend number from the slice. A slice event can trigger a
+		// render before the Service cache has the new port. Discover peers
+		// when the Service completes the match. A target-only edit preserves
+		// the pair, so the slice event can drive that render.
+		change.discoverPeers = change.discoverPeers || !exists
+		// Port-only policies can gain a first permit from a numeric Service
+		// declaration when that port has no published slice backends.
+		change.discoverByPort = change.discoverByPort || !exists || oldPort.target != target
+		// Existing permits must follow changes to the frontend port number.
+		change.notifyConsumers = change.notifyConsumers || (exists && oldPort.frontend != port.Port)
+		// Range lookup scans Services with named targets when slices resolve
+		// to different numbers. Numeric declarations supply index keys directly.
+		hasNamedTarget = hasNamedTarget || target.Type == intstr.String
+		recordServicePolicyNumericTarget(newTargetKeys, key.protocol, target)
+	}
+	// A target edit can invalidate a prior permit as well as create one.
+	change.notifyConsumers = change.notifyConsumers || change.discoverByPort
+	if portCountChanged || change.discoverByPort {
+		cont.indexMutex.Lock()
+		cont.updateServicePolicyTargetsLocked(serviceKey, oldTargetKeys, newTargetKeys, hasNamedTarget)
+		cont.indexMutex.Unlock()
+	}
+	return change
+}
+
+func (cont *AciController) queueServicePolicyChange(servicekey string, discoverByPort, discoverPeers bool) {
+	if cont.isCNOEnabled() || cont.config.DisableHppRendering {
+		return
+	}
+	change := servicePolicyChange{serviceKey: servicekey}
+	if discoverPeers {
+		cont.indexMutex.Lock()
+		change = cont.servicePolicyChangeLocked(servicekey, "")
+		cont.indexMutex.Unlock()
+	}
+	cont.queueServicePolicyConsumers([]servicePolicyChange{change}, discoverByPort)
+}
+
+type slicePolicyTarget struct {
+	protocol    v1.Protocol
+	number      int
+	podPortName string
+}
+
+func (target slicePolicyTarget) indexKey() string {
+	if target.number != 0 {
+		return string(target.protocol) + "-num-" + strconv.Itoa(target.number)
+	}
+	return string(target.protocol) + "-name-" + target.podPortName
+}
+
+func allSlicesResolveToPort(resolvedPortBySlice map[string]int, resolvedPortNumber int) bool {
+	for _, backend := range resolvedPortBySlice {
+		if backend != resolvedPortNumber {
+			return false
+		}
+	}
+	return len(resolvedPortBySlice) != 0
+}
+
+func countContributingSlices(sliceKeysByPortNumber map[int]map[string]bool) int {
+	contributingSliceCount := 0
+	for _, sliceKeys := range sliceKeysByPortNumber {
+		contributingSliceCount += len(sliceKeys)
+	}
+	return contributingSliceCount
+}
+
+// slicePolicyUniformPortNumbers derives both numeric targets from the unchanged
+// slices in one pass. Zero means the port has no uniform backend number.
+func slicePolicyUniformPortNumbers(resolvedPortBySlice map[string]int, sliceKey string, oldResolvedPort, newResolvedPort int) (int, int) {
+	otherResolvedPort := 0
+	for key, backend := range resolvedPortBySlice {
+		if key == sliceKey {
+			continue
+		}
+		if otherResolvedPort != 0 && backend != otherResolvedPort {
+			return 0, 0
+		}
+		otherResolvedPort = backend
+	}
+	if otherResolvedPort == 0 {
+		return oldResolvedPort, newResolvedPort
+	}
+	oldTarget, newTarget := 0, 0
+	if oldResolvedPort == 0 || oldResolvedPort == otherResolvedPort {
+		oldTarget = otherResolvedPort
+	}
+	if newResolvedPort == 0 || newResolvedPort == otherResolvedPort {
+		newTarget = otherResolvedPort
+	}
+	return oldTarget, newTarget
+}
+
+// cancelSharedTargetWithdrawals cancels withdrawals for keys still supplied by
+// another Service port. Test only keys pending withdrawal.
+func cancelSharedTargetWithdrawals(withdrawals map[slicePolicyTarget]struct{}, ports map[portNameProtocol]*namedPortServiceIndexPort) {
+	for portKey, indexedPort := range ports {
+		if len(withdrawals) == 0 {
+			return
+		}
+		for _, resolvedPortNumber := range indexedPort.resolvedPortBySlice {
+			target := slicePolicyTarget{protocol: portKey.protocol, number: resolvedPortNumber}
+			if _, pending := withdrawals[target]; pending && allSlicesResolveToPort(indexedPort.resolvedPortBySlice, resolvedPortNumber) {
+				delete(withdrawals, target)
+			}
+			break
+		}
+		for podPortName, sliceKeysByPortNumber := range indexedPort.sliceKeysByPodPortName {
+			target := slicePolicyTarget{protocol: portKey.protocol, podPortName: podPortName}
+			if _, pending := withdrawals[target]; pending && countContributingSlices(sliceKeysByPortNumber) == len(indexedPort.resolvedPortBySlice) {
+				delete(withdrawals, target)
+			}
+		}
+	}
+}
+
+func (cont *AciController) addServicePolicyTargetLocked(serviceKey, targetKey string, source targetPortSources) {
+	sourcesByService := cont.targetPortIndex[targetKey]
+	if sourcesByService == nil {
+		sourcesByService = make(targetSourcesByService)
+		cont.targetPortIndex[targetKey] = sourcesByService
+	}
+	if oldSources := sourcesByService[serviceKey]; oldSources&source == 0 {
+		sourcesByService[serviceKey] = oldSources | source
+	}
+}
+
+func (cont *AciController) removeServicePolicyTargetLocked(serviceKey, targetKey string, source targetPortSources) {
+	sourcesByService := cont.targetPortIndex[targetKey]
+	// Clear this source's bit while preserving any other source.
+	if remainingSources := sourcesByService[serviceKey] &^ source; remainingSources != 0 {
+		sourcesByService[serviceKey] = remainingSources
+		return
+	}
+	delete(sourcesByService, serviceKey)
+	if len(sourcesByService) == 0 {
+		delete(cont.targetPortIndex, targetKey)
+	}
+}
+
+// updateServicePolicyTargetsLocked applies the Service-wide target membership diff.
+// On update, oldTargetKeys describes the keys published by the previous Service callback.
+func (cont *AciController) updateServicePolicyTargetsLocked(serviceKey string, oldTargetKeys, newTargetKeys map[string]struct{}, hasNamedTarget bool) {
+	for targetKey := range oldTargetKeys {
+		if _, remains := newTargetKeys[targetKey]; !remains {
+			cont.removeServicePolicyTargetLocked(serviceKey, targetKey, targetPortFromService)
+		}
+	}
+	for targetKey := range newTargetKeys {
+		if _, existed := oldTargetKeys[targetKey]; !existed {
+			cont.addServicePolicyTargetLocked(serviceKey, targetKey, targetPortFromService)
+		}
+	}
+	if hasNamedTarget {
+		cont.namedTargetServices[serviceKey] = true
+	} else {
+		delete(cont.namedTargetServices, serviceKey)
+	}
 }
 
 func (cont *AciController) serviceAdded(obj interface{}) {
@@ -2258,11 +2463,8 @@ func (cont *AciController) serviceAdded(obj interface{}) {
 		return
 	}
 
-	cont.indexMutex.Lock()
-	ports := cont.processServiceTargetPorts(service, servicekey, false)
-	cont.queuePortNetPolUpdates(ports)
-	cont.updateTargetPortIndex(true, servicekey, nil, ports)
-	cont.indexMutex.Unlock()
+	cont.addServicePolicyDeclarations(servicekey, service)
+	cont.queueServicePolicyChange(servicekey, true, true)
 
 	cont.queueServiceUpdateByKey(servicekey)
 }
@@ -2276,46 +2478,38 @@ func (cont *AciController) serviceUpdated(oldSvc, newSvc interface{}) {
 			Error("Could not create service key: ", err)
 		return
 	}
-	if !reflect.DeepEqual(oldservice.Spec.Ports, newservice.Spec.Ports) {
-		cont.indexMutex.Lock()
-		oldPorts := cont.processServiceTargetPorts(oldservice, servicekey, true)
-		newPorts := cont.processServiceTargetPorts(newservice, servicekey, false)
-		cont.queuePortNetPolUpdates(oldPorts)
-		cont.updateTargetPortIndex(true, servicekey, oldPorts, newPorts)
-		cont.queuePortNetPolUpdates(newPorts)
-		cont.indexMutex.Unlock()
+	replaced := oldservice.UID != newservice.UID
+	change := cont.updateServicePolicyPorts(servicekey, oldservice.Spec.Ports, newservice.Spec.Ports)
+
+	// Discover policies that may gain a first permit after Service replacement
+	// or ClusterIP allocation. A relist can skip the ExternalName state between
+	// a headless Service and one with an allocated ClusterIP.
+	oldClusterIP, newClusterIP := oldservice.Spec.ClusterIP, newservice.Spec.ClusterIP
+	firstClusterIP := (oldClusterIP == "" || oldClusterIP == v1.ClusterIPNone) &&
+		newClusterIP != "" && newClusterIP != v1.ClusterIPNone
+	discoverFirstPermit := replaced || firstClusterIP
+	if discoverFirstPermit || change.notifyConsumers ||
+		!maps.Equal(servicePolicyFrontendIPs(oldservice), servicePolicyFrontendIPs(newservice)) {
+		cont.queueServicePolicyChange(servicekey, discoverFirstPermit || change.discoverByPort, discoverFirstPermit || change.discoverPeers)
 	}
 	cont.queueServiceUpdateByKey(servicekey)
 }
 
 func (cont *AciController) serviceDeleted(obj interface{}) {
 	service, isService := obj.(*v1.Service)
-	if !isService {
-		deletedState, ok := obj.(cache.DeletedFinalStateUnknown)
-		if !ok {
-			serviceLogger(cont.log, service).
-				Error("Received unexpected object: ", obj)
-			return
-		}
-		service, ok = deletedState.Obj.(*v1.Service)
-		if !ok {
-			serviceLogger(cont.log, service).
-				Error("DeletedFinalStateUnknown contained non-Services object: ", deletedState.Obj)
-			return
-		}
+	_, isTombstone := obj.(cache.DeletedFinalStateUnknown)
+	if !isService && !isTombstone {
+		cont.log.Errorf("Unexpected object in Service delete: %T", obj)
+		return
 	}
-	servicekey, err := cache.MetaNamespaceKeyFunc(service)
+	servicekey, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
 	if err != nil {
-		serviceLogger(cont.log, service).
-			Error("Could not create service key: ", err)
+		cont.log.WithError(err).Error("Could not create service key")
 		return
 	}
 
-	cont.indexMutex.Lock()
-	ports := cont.processServiceTargetPorts(service, servicekey, true)
-	cont.updateTargetPortIndex(true, servicekey, ports, nil)
-	cont.queuePortNetPolUpdates(ports)
-	cont.indexMutex.Unlock()
+	cont.deleteServicePolicyDeclarations(servicekey, service)
+	cont.queueServicePolicyChange(servicekey, false, false)
 
 	deletedServiceKey := "DELETED_" + servicekey
 	cont.queueServiceUpdateByKey(deletedServiceKey)
@@ -2326,16 +2520,6 @@ func (cont *AciController) serviceFullSync() {
 		func(sobj interface{}) {
 			cont.queueServiceUpdate(sobj.(*v1.Service))
 		})
-}
-
-func (cont *AciController) getEndpointSliceIps(endpointSlice *discovery.EndpointSlice) map[string]bool {
-	ips := make(map[string]bool)
-	for _, endpoints := range endpointSlice.Endpoints {
-		for _, addr := range endpoints.Addresses {
-			ips[addr] = true
-		}
-	}
-	return ips
 }
 
 func (cont *AciController) notReadyEndpointPresent(endpointSlice *discovery.EndpointSlice) bool {
@@ -2385,141 +2569,397 @@ func (cont *AciController) processDelayedEpSlices() {
 	}
 }
 
-func (cont *AciController) updateTargetPortIndexEpSlice(key string, port discovery.EndpointPort, serviceKey string, old bool) {
-	portNum := int(*port.Port)
+func (cont *AciController) queueEndpointSlicePolicy(slice *discovery.EndpointSlice) {
+	if cont.isCNOEnabled() || cont.config.DisableHppRendering {
+		return
+	}
+	key, err := cache.MetaNamespaceKeyFunc(slice)
+	if err == nil {
+		cont.endpointSlicePolicyQueue.Add(key)
+	}
+}
 
-	if old {
-		entry := cont.targetPortIndex[key]
-		if entry != nil {
-			if svcKeys := entry.portMapping.portServiceMap[portNum]; svcKeys != nil {
-				delete(svcKeys, serviceKey)
-				if len(svcKeys) == 0 {
-					delete(entry.portMapping.portServiceMap, portNum)
+// podServicePortDeclarations collects Pod port names for matching NetworkPolicy
+// ports against the resolved backend ports in an EndpointSlice.
+// Kubernetes documents Pod-wide port-name uniqueness. As of v1.37.3, the API
+// server still accepts duplicate port names across containers with a warning.
+// Keep the first number per name and protocol, searching regular containers
+// before init containers.
+func podServicePortDeclarations(pod *v1.Pod) map[portNameProtocol]int {
+	declaredPodPorts := make(map[portNameProtocol]int)
+	add := func(container v1.Container) {
+		for _, port := range container.Ports {
+			if port.Name == "" {
+				continue
+			}
+			key := portNameProtocol{port.Name, normalizedServiceProtocol(&port.Protocol)}
+			if _, exists := declaredPodPorts[key]; !exists {
+				declaredPodPorts[key] = int(port.ContainerPort)
+			}
+		}
+	}
+	for _, container := range pod.Spec.Containers {
+		add(container)
+	}
+	for _, container := range pod.Spec.InitContainers {
+		add(container)
+	}
+	return declaredPodPorts
+}
+
+type endpointSlicePolicyPort struct {
+	resolvedPortNumber int
+	podPortNames       map[string]bool
+}
+
+// buildEndpointSlicePolicy finds the Pod port names common to each slice port
+// and picks a representative endpoint for policy discovery. It returns true
+// to retry when a referenced Pod cannot yet be resolved.
+func (cont *AciController) buildEndpointSlicePolicy(slice *discovery.EndpointSlice) (map[portNameProtocol]endpointSlicePolicyPort, servicePolicyRepresentative, bool) {
+	var representative servicePolicyRepresentative
+	if len(slice.Endpoints) == 0 {
+		return nil, representative, false
+	}
+
+	computedSlicePorts := make(map[portNameProtocol]endpointSlicePolicyPort)
+	for _, endpointPort := range slice.Ports {
+		if endpointPort.Port == nil || *endpointPort.Port <= 0 || *endpointPort.Port > 65535 {
+			continue
+		}
+		var name string
+		if endpointPort.Name != nil {
+			name = *endpointPort.Name
+		}
+		computedSlicePorts[portNameProtocol{name, normalizedServiceProtocol(endpointPort.Protocol)}] = endpointSlicePolicyPort{
+			resolvedPortNumber: int(*endpointPort.Port),
+			podPortNames:       make(map[string]bool),
+		}
+	}
+	if len(computedSlicePorts) == 0 {
+		return nil, representative, false
+	}
+
+	for i, endpoint := range slice.Endpoints {
+		var declaredPodPorts map[portNameProtocol]int
+		var podKey string
+		if ref := endpoint.TargetRef; ref != nil && ref.Kind == "Pod" && ref.Namespace != "" && ref.Name != "" {
+			podKey = ref.Namespace + "/" + ref.Name
+			obj, exists, err := cont.podIndexer.GetByKey(podKey)
+			if err != nil || !exists {
+				logger := cont.log.WithFields(logrus.Fields{
+					"endpointSlice": slice.Namespace + "/" + slice.Name,
+					"pod":           podKey,
+				})
+				if err != nil {
+					logger.WithError(err).Error("Could not look up Pod for EndpointSlice policy reconciliation")
+				} else {
+					logger.Debug("Retrying EndpointSlice policy reconciliation while Pod is absent from cache")
 				}
+				return nil, servicePolicyRepresentative{}, true
 			}
-			if !entry.hasServiceKeys() && len(entry.networkPolicyKeys) == 0 {
-				delete(cont.targetPortIndex, key)
+			pod := obj.(*v1.Pod)
+			if ref.UID != "" && ref.UID != pod.UID {
+				cont.log.WithFields(logrus.Fields{
+					"endpointSlice": slice.Namespace + "/" + slice.Name,
+					"pod":           podKey,
+					"targetRefUID":  ref.UID,
+					"cachedPodUID":  pod.UID,
+				}).Debug("Retrying EndpointSlice policy reconciliation because the Pod UID differs from TargetRef")
+				return nil, servicePolicyRepresentative{}, true
 			}
+			declaredPodPorts = podServicePortDeclarations(pod)
 		}
-	} else {
-		entry := cont.targetPortIndex[key]
-		if entry == nil {
-			proto := v1.ProtocolTCP
-			if port.Protocol != nil {
-				proto = *port.Protocol
-			}
-			entry = &portIndexEntry{
-				portMapping: targetPort{
-					proto:          proto,
-					portServiceMap: make(map[int]map[string]bool),
-				},
-				networkPolicyKeys: make(map[string]bool),
-			}
-			cont.targetPortIndex[key] = entry
-		}
-		if entry.portMapping.portServiceMap[portNum] == nil {
-			entry.portMapping.portServiceMap[portNum] = make(map[string]bool)
-		}
-		entry.portMapping.portServiceMap[portNum][serviceKey] = true
-	}
-}
-
-// epSlicePortInfo captures per-key metadata needed for diffing old vs new
-// endpoint slice port entries in resolveServiceNamedPortFromEpSlice.
-type epSlicePortInfo struct {
-	port        discovery.EndpointPort
-	portNum     int
-	svcPortName string // non-empty when the entry tracks a named service port in namedPortServiceIndex
-}
-
-// getEpSlicePortKeys computes the set of targetPortIndex keys that an
-// endpoint slice would produce, keyed by targetPortIndex key string.
-func (cont *AciController) getEpSlicePortKeys(epSlice *discovery.EndpointSlice, serviceKey string, hasIndex bool) map[string]*epSlicePortInfo {
-	if epSlice == nil {
-		return nil
-	}
-	result := make(map[string]*epSlicePortInfo)
-
-	var containerPortNames map[int]string
-	for i := range epSlice.Endpoints {
-		ep := &epSlice.Endpoints[i]
-		if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
-			podObj, exists, err := cont.podIndexer.GetByKey(
-				ep.TargetRef.Namespace + "/" + ep.TargetRef.Name)
-			if exists && err == nil {
-				pod := podObj.(*v1.Pod)
-				containerPortNames = make(map[int]string)
-				for ci := range pod.Spec.Containers {
-					for _, cp := range pod.Spec.Containers[ci].Ports {
-						if cp.Name != "" {
-							containerPortNames[int(cp.ContainerPort)] = cp.Name
-						}
+		if len(representative.ips) == 0 {
+			for _, address := range endpoint.Addresses {
+				if ip := net.ParseIP(address); ip != nil {
+					canonical := ip.String()
+					if !slices.Contains(representative.ips, canonical) {
+						representative.ips = append(representative.ips, canonical)
 					}
 				}
-				break
+			}
+			if len(representative.ips) != 0 {
+				representative.podKey = podKey
+			}
+		}
+
+		// Slice ports apply to all endpoints. Every endpoint must declare the
+		// Pod port name at this backend number and protocol.
+		for portKey, computedSlicePort := range computedSlicePorts {
+			if i == 0 {
+				for declaration, declaredPortNumber := range declaredPodPorts {
+					if declaration.protocol == portKey.protocol && declaredPortNumber == computedSlicePort.resolvedPortNumber {
+						computedSlicePort.podPortNames[declaration.name] = true
+					}
+				}
+				continue
+			}
+			for podPortName := range computedSlicePort.podPortNames {
+				if declaredPodPorts[portNameProtocol{podPortName, portKey.protocol}] != computedSlicePort.resolvedPortNumber {
+					delete(computedSlicePort.podPortNames, podPortName)
+				}
 			}
 		}
 	}
-
-	for _, port := range epSlice.Ports {
-		if port.Port == nil {
-			continue
-		}
-		portNum := int(*port.Port)
-
-		if hasIndex && port.Name != nil {
-			key := portProto(port.Protocol) + "-num-" + strconv.Itoa(portNum)
-			result[key] = &epSlicePortInfo{
-				port:        port,
-				portNum:     portNum,
-				svcPortName: *port.Name,
-			}
-		}
-
-		if cpName, found := containerPortNames[portNum]; found {
-			key := portProto(port.Protocol) + "-name-" + cpName
-			result[key] = &epSlicePortInfo{
-				port:    port,
-				portNum: portNum,
-			}
-		}
+	if len(representative.ips) == 0 {
+		return nil, representative, false
 	}
-	return result
+	return computedSlicePorts, representative, false
 }
 
-func (cont *AciController) resolveServiceNamedPortFromEpSlice(oldEpSlice, newEpSlice *discovery.EndpointSlice, serviceKey string) {
-	indexEntry, hasIndex := cont.namedPortServiceIndex[serviceKey]
-
-	oldKeys := cont.getEpSlicePortKeys(oldEpSlice, serviceKey, hasIndex)
-	newKeys := cont.getEpSlicePortKeys(newEpSlice, serviceKey, hasIndex)
-
-	// Remove entries present in old but not in new
-	for key, info := range oldKeys {
-		if _, ok := newKeys[key]; ok {
-			continue
+func setSlicePortNameContribution(sliceKeysByPortNumber map[int]map[string]bool, resolvedPortNumber int, sliceKey string, add bool) {
+	if add {
+		if sliceKeysByPortNumber[resolvedPortNumber] == nil {
+			sliceKeysByPortNumber[resolvedPortNumber] = make(map[string]bool)
 		}
-		if hasIndex && info.svcPortName != "" {
-			if portEntry, ok := (*indexEntry)[info.svcPortName]; ok && portEntry != nil {
-				delete(portEntry.resolvedPorts, info.portNum)
-				cont.log.Debugf("Deleting port: %d from service %s resolved target port. Resolved ports: %v", info.portNum, serviceKey, portEntry.resolvedPorts)
+		sliceKeysByPortNumber[resolvedPortNumber][sliceKey] = true
+		return
+	}
+	delete(sliceKeysByPortNumber[resolvedPortNumber], sliceKey)
+	if len(sliceKeysByPortNumber[resolvedPortNumber]) == 0 {
+		delete(sliceKeysByPortNumber, resolvedPortNumber)
+	}
+}
+
+// replaceSlicePolicyPort updates numeric and named target coverage. A slice
+// joining or leaving can change coverage for every Pod port name.
+func replaceSlicePolicyPort(sliceKey string, portKey portNameProtocol, indexedPort *namedPortServiceIndexPort,
+	computedSlicePort endpointSlicePolicyPort, withdrawals, additions map[slicePolicyTarget]struct{}) bool {
+	oldResolvedPort := indexedPort.resolvedPortBySlice[sliceKey]
+	newResolvedPort := computedSlicePort.resolvedPortNumber
+	if oldResolvedPort == 0 && newResolvedPort == 0 {
+		return false
+	}
+	oldSliceCount := len(indexedPort.resolvedPortBySlice)
+	resolvedPortChanged := oldResolvedPort != newResolvedPort
+	if resolvedPortChanged {
+		oldTarget, newTarget := slicePolicyUniformPortNumbers(indexedPort.resolvedPortBySlice, sliceKey, oldResolvedPort, newResolvedPort)
+		if oldTarget != newTarget {
+			if oldTarget != 0 {
+				withdrawals[slicePolicyTarget{protocol: portKey.protocol, number: oldTarget}] = struct{}{}
+			}
+			if newTarget != 0 {
+				additions[slicePolicyTarget{protocol: portKey.protocol, number: newTarget}] = struct{}{}
 			}
 		}
-		cont.updateTargetPortIndexEpSlice(key, info.port, serviceKey, true)
+		if newResolvedPort == 0 {
+			delete(indexedPort.resolvedPortBySlice, sliceKey)
+		} else {
+			indexedPort.resolvedPortBySlice[sliceKey] = newResolvedPort
+		}
 	}
-
-	// Add entries present in new but not in old
-	for key, info := range newKeys {
-		if _, ok := oldKeys[key]; ok {
+	changed := resolvedPortChanged
+	newSliceCount := len(indexedPort.resolvedPortBySlice)
+	sliceCountChanged := oldSliceCount != newSliceCount
+	for podPortName, sliceKeysByPortNumber := range indexedPort.sliceKeysByPodPortName {
+		hadPortName := sliceKeysByPortNumber[oldResolvedPort][sliceKey]
+		hasPortName := computedSlicePort.podPortNames[podPortName]
+		contributionChanged := hadPortName != hasPortName
+		checkCoverage := contributionChanged || sliceCountChanged
+		if !checkCoverage && (!resolvedPortChanged || !hadPortName) {
 			continue
 		}
-		if hasIndex && info.svcPortName != "" {
-			if portEntry, ok := (*indexEntry)[info.svcPortName]; ok && portEntry != nil {
-				portEntry.resolvedPorts[info.portNum] = true
-				cont.log.Debugf("Adding port: %d to service %s resolved target port. Resolved ports: %v", info.portNum, serviceKey, portEntry.resolvedPorts)
+		if checkCoverage {
+			contributingSliceCount := countContributingSlices(sliceKeysByPortNumber)
+			wasCovered := oldSliceCount != 0 && contributingSliceCount == oldSliceCount
+			if contributionChanged {
+				if hasPortName {
+					contributingSliceCount++
+				} else {
+					contributingSliceCount--
+				}
+			}
+			isCovered := newSliceCount != 0 && contributingSliceCount == newSliceCount
+			if wasCovered != isCovered {
+				target := slicePolicyTarget{protocol: portKey.protocol, podPortName: podPortName}
+				if isCovered {
+					additions[target] = struct{}{}
+				} else {
+					withdrawals[target] = struct{}{}
+				}
 			}
 		}
-		cont.updateTargetPortIndexEpSlice(key, info.port, serviceKey, false)
+		if hadPortName {
+			setSlicePortNameContribution(sliceKeysByPortNumber, oldResolvedPort, sliceKey, false)
+		}
+		if hasPortName {
+			setSlicePortNameContribution(sliceKeysByPortNumber, newResolvedPort, sliceKey, true)
+		}
+		if len(sliceKeysByPortNumber) == 0 {
+			delete(indexedPort.sliceKeysByPodPortName, podPortName)
+		}
+		changed = changed || contributionChanged
 	}
+	for podPortName := range computedSlicePort.podPortNames {
+		if indexedPort.sliceKeysByPodPortName[podPortName] != nil {
+			continue
+		}
+		indexedPort.sliceKeysByPodPortName[podPortName] = map[int]map[string]bool{newResolvedPort: {sliceKey: true}}
+		if newSliceCount == 1 {
+			additions[slicePolicyTarget{protocol: portKey.protocol, podPortName: podPortName}] = struct{}{}
+		}
+		changed = true
+	}
+	return changed
+}
+
+// replaceEndpointSlicePolicyLocked applies one slice's contributions and
+// returns representatives for policy discovery and whether port facts changed.
+func (cont *AciController) replaceEndpointSlicePolicyLocked(serviceKey, sliceKey string,
+	computedSlicePorts map[portNameProtocol]endpointSlicePolicyPort, newRepresentative servicePolicyRepresentative) (servicePolicyChange, bool) {
+	serviceIndexEntry := cont.namedPortServiceIndex[serviceKey]
+	withdrawals := make(map[slicePolicyTarget]struct{})
+	additions := make(map[slicePolicyTarget]struct{})
+	portsChanged := false
+	for portKey, indexedPort := range serviceIndexEntry.ports {
+		if !replaceSlicePolicyPort(sliceKey, portKey, indexedPort, computedSlicePorts[portKey], withdrawals, additions) {
+			continue
+		}
+		portsChanged = true
+		if len(indexedPort.resolvedPortBySlice) == 0 {
+			delete(serviceIndexEntry.ports, portKey)
+		}
+	}
+	for portKey, computedSlicePort := range computedSlicePorts {
+		if serviceIndexEntry.ports[portKey] != nil {
+			continue
+		}
+		if serviceIndexEntry.ports == nil {
+			serviceIndexEntry.ports = make(map[portNameProtocol]*namedPortServiceIndexPort)
+		}
+		indexedPort := &namedPortServiceIndexPort{
+			resolvedPortBySlice:    make(map[string]int),
+			sliceKeysByPodPortName: make(map[string]map[int]map[string]bool),
+		}
+		replaceSlicePolicyPort(sliceKey, portKey, indexedPort, computedSlicePort, withdrawals, additions)
+		serviceIndexEntry.ports[portKey] = indexedPort
+		portsChanged = true
+	}
+	for target := range additions {
+		if _, pending := withdrawals[target]; pending {
+			delete(withdrawals, target)
+		} else {
+			cont.addServicePolicyTargetLocked(serviceKey, target.indexKey(), targetPortFromSlice)
+		}
+	}
+	// A port can keep supplying one key while this update changes another.
+	// Check all surviving ports before withdrawing a shared key.
+	if len(withdrawals) != 0 {
+		cancelSharedTargetWithdrawals(withdrawals, serviceIndexEntry.ports)
+	}
+	for target := range withdrawals {
+		cont.removeServicePolicyTargetLocked(serviceKey, target.indexKey(), targetPortFromSlice)
+	}
+
+	// Slices of one Service share a single IP index membership per
+	// representative IP. Keep it while another slice still supplies that IP.
+	// Use surviving representatives to find policies that may gain a first
+	// Service permit after a backend is removed.
+	change := cont.servicePolicyChangeLocked(serviceKey, sliceKey)
+	oldRepresentative := serviceIndexEntry.representatives[sliceKey]
+	for _, ip := range oldRepresentative.ips {
+		if !change.representativeIPs[ip] && !slices.Contains(newRepresentative.ips, ip) {
+			cont.updateIpIndexEntry(cont.endpointsIpIndex, ip, serviceKey, false)
+		}
+	}
+	for _, ip := range newRepresentative.ips {
+		if !change.representativeIPs[ip] && !slices.Contains(oldRepresentative.ips, ip) {
+			cont.updateIpIndexEntry(cont.endpointsIpIndex, ip, serviceKey, true)
+		}
+	}
+	change.addRepresentative(oldRepresentative)
+	change.addRepresentative(newRepresentative)
+	if len(computedSlicePorts) == 0 {
+		delete(serviceIndexEntry.representatives, sliceKey)
+	} else {
+		if serviceIndexEntry.representatives == nil {
+			serviceIndexEntry.representatives = make(map[string]servicePolicyRepresentative)
+		}
+		serviceIndexEntry.representatives[sliceKey] = newRepresentative
+	}
+	if len(serviceIndexEntry.ports) == 0 {
+		delete(cont.namedPortServiceIndex, serviceKey)
+	} else {
+		cont.namedPortServiceIndex[serviceKey] = serviceIndexEntry
+	}
+	return change, portsChanged
+}
+
+func (change *servicePolicyChange) addRepresentative(representative servicePolicyRepresentative) {
+	if representative.podKey != "" {
+		change.representativePodKeys[representative.podKey] = true
+	}
+	for _, ip := range representative.ips {
+		change.representativeIPs[ip] = true
+	}
+}
+
+// servicePolicyChangeLocked collects representatives for policy discovery.
+// Pass a slice key to exclude its representative during a replacement.
+func (cont *AciController) servicePolicyChangeLocked(serviceKey, excludedSliceKey string) servicePolicyChange {
+	change := servicePolicyChange{
+		serviceKey:            serviceKey,
+		representativeIPs:     make(map[string]bool),
+		representativePodKeys: make(map[string]bool),
+	}
+	for sliceKey, representative := range cont.namedPortServiceIndex[serviceKey].representatives {
+		if sliceKey != excludedSliceKey {
+			change.addRepresentative(representative)
+		}
+	}
+	return change
+}
+
+// reconcileEndpointSlicePolicy publishes the latest slice contribution or
+// withdraws it on deletion. It returns true to retry with prior facts intact.
+func (cont *AciController) reconcileEndpointSlicePolicy(sliceKey string) bool {
+	obj, exists, err := cont.endpointSliceIndexer.GetByKey(sliceKey)
+	if err != nil {
+		cont.log.WithError(err).WithField("endpointSlice", sliceKey).
+			Error("Could not read EndpointSlice for policy reconciliation")
+		return true
+	}
+	var newServiceKey string
+	var computedSlicePorts map[portNameProtocol]endpointSlicePolicyPort
+	var representative servicePolicyRepresentative
+	if exists {
+		slice := obj.(*discovery.EndpointSlice)
+		if serviceKey, valid := getServiceKey(slice); valid {
+			var retry bool
+			computedSlicePorts, representative, retry = cont.buildEndpointSlicePolicy(slice)
+			if retry {
+				return true
+			}
+			if len(computedSlicePorts) != 0 {
+				newServiceKey = serviceKey
+			}
+		}
+	}
+
+	cont.indexMutex.Lock()
+	oldServiceKey := cont.endpointSliceServiceKeys[sliceKey]
+	changes := make([]servicePolicyChange, 0, 2)
+	portsChanged := false
+	if oldServiceKey != "" && oldServiceKey != newServiceKey {
+		change, changed := cont.replaceEndpointSlicePolicyLocked(oldServiceKey, sliceKey, nil, servicePolicyRepresentative{})
+		changes = append(changes, change)
+		portsChanged = changed
+	}
+	if newServiceKey == "" {
+		delete(cont.endpointSliceServiceKeys, sliceKey)
+	} else {
+		change, changed := cont.replaceEndpointSlicePolicyLocked(newServiceKey, sliceKey, computedSlicePorts, representative)
+		changes = append(changes, change)
+		portsChanged = portsChanged || changed
+		cont.endpointSliceServiceKeys[sliceKey] = newServiceKey
+	}
+	cont.indexMutex.Unlock()
+
+	// Subnet rendering reads live slices. Notify even when coalesced edits
+	// leave the published state unchanged, since a render may have seen one
+	// of the intermediate versions.
+	cont.queueServicePolicyConsumers(changes, portsChanged)
+	return false
 }
 
 func (cont *AciController) endpointSliceAdded(obj interface{}) {
@@ -2528,19 +2968,11 @@ func (cont *AciController) endpointSliceAdded(obj interface{}) {
 		cont.log.Error("error processing Endpointslice object: ", obj)
 		return
 	}
+	cont.queueEndpointSlicePolicy(endpointslice)
 	servicekey, valid := getServiceKey(endpointslice)
 	if !valid {
 		return
 	}
-	ips := cont.getEndpointSliceIps(endpointslice)
-	cont.indexMutex.Lock()
-	cont.updateIpIndex(cont.endpointsIpIndex, nil, ips, servicekey)
-	cont.resolveServiceNamedPortFromEpSlice(nil, endpointslice, servicekey)
-	cont.queueIPNetPolUpdates(ips)
-	cont.indexMutex.Unlock()
-
-	cont.queueEndpointSliceNetPolUpdates(endpointslice)
-
 	cont.queueServiceUpdateByKey(servicekey)
 	cont.log.Info("EndPointSlice Object Added: ", servicekey)
 }
@@ -2559,17 +2991,11 @@ func (cont *AciController) endpointSliceDeleted(obj interface{}) {
 			return
 		}
 	}
+	cont.queueEndpointSlicePolicy(endpointslice)
 	servicekey, valid := getServiceKey(endpointslice)
 	if !valid {
 		return
 	}
-	ips := cont.getEndpointSliceIps(endpointslice)
-	cont.indexMutex.Lock()
-	cont.updateIpIndex(cont.endpointsIpIndex, ips, nil, servicekey)
-	cont.resolveServiceNamedPortFromEpSlice(endpointslice, nil, servicekey)
-	cont.queueIPNetPolUpdates(ips)
-	cont.indexMutex.Unlock()
-	cont.queueEndpointSliceNetPolUpdates(endpointslice)
 	cont.queueServiceUpdateByKey(servicekey)
 }
 
@@ -2623,14 +3049,14 @@ func (cont *AciController) isDeleteEndpointSlice(oldendpointslice, newendpointsl
 
 func (cont *AciController) doendpointSliceUpdatedDelay(oldendpointslice *discovery.EndpointSlice,
 	newendpointslice *discovery.EndpointSlice) {
-	svc, ns, valid := getServiceNameAndNs(newendpointslice)
-	if !valid {
-		return
-	}
 	svckey, valid := getServiceKey(newendpointslice)
 	if !valid {
+		// If the Service label was removed, bypass the graph delay so the policy
+		// worker can withdraw the slice's contribution to its previous Service.
+		cont.doendpointSliceUpdated(oldendpointslice, newendpointslice)
 		return
 	}
+	svc, ns := newendpointslice.Labels[discovery.LabelServiceName], newendpointslice.Namespace
 	delay := cont.config.ServiceGraphEndpointAddDelay.Delay
 	svcDelay, exists := cont.svcInAddDelayList(svc, ns)
 	if svcDelay > 0 {
@@ -2678,64 +3104,29 @@ func (cont *AciController) endpointSliceUpdated(oldobj, newobj interface{}) {
 
 func (cont *AciController) doendpointSliceUpdated(oldendpointslice *discovery.EndpointSlice,
 	newendpointslice *discovery.EndpointSlice) {
+	// A Service frontend permit depends on which backend addresses and ports
+	// the policy allows. The slice also supplies the Pod references used to
+	// resolve named ports.
+	if oldendpointslice.UID != newendpointslice.UID ||
+		oldendpointslice.Labels[discovery.LabelServiceName] != newendpointslice.Labels[discovery.LabelServiceName] ||
+		!reflect.DeepEqual(oldendpointslice.Ports, newendpointslice.Ports) ||
+		!reflect.DeepEqual(oldendpointslice.Endpoints, newendpointslice.Endpoints) {
+		cont.queueEndpointSlicePolicy(newendpointslice)
+	}
 	servicekey, valid := getServiceKey(newendpointslice)
 	if !valid {
 		return
-	}
-	oldIps := cont.getEndpointSliceIps(oldendpointslice)
-	newIps := cont.getEndpointSliceIps(newendpointslice)
-	if !reflect.DeepEqual(oldIps, newIps) {
-		cont.indexMutex.Lock()
-		cont.resolveServiceNamedPortFromEpSlice(oldendpointslice, newendpointslice, servicekey)
-		cont.queueIPNetPolUpdates(oldIps)
-		cont.updateIpIndex(cont.endpointsIpIndex, oldIps, newIps, servicekey)
-		cont.queueIPNetPolUpdates(newIps)
-		cont.indexMutex.Unlock()
-	}
-
-	if !reflect.DeepEqual(oldendpointslice.Endpoints, newendpointslice.Endpoints) {
-		cont.queueEndpointSliceNetPolUpdates(oldendpointslice)
-		cont.queueEndpointSliceNetPolUpdates(newendpointslice)
 	}
 	cont.log.Debug("EndPointSlice Object Update: ", servicekey)
 	cont.queueServiceUpdateByKey(servicekey)
 }
 
-func (cont *AciController) queueEndpointSliceNetPolUpdates(endpointslice *discovery.EndpointSlice) {
-	for _, endpoint := range endpointslice.Endpoints {
-		if endpoint.TargetRef == nil || endpoint.TargetRef.Kind != "Pod" ||
-			endpoint.TargetRef.Namespace == "" || endpoint.TargetRef.Name == "" {
-			continue
-		}
-		if endpoint.Conditions.Ready != nil && !*endpoint.Conditions.Ready {
-			continue
-		}
-		podkey := endpoint.TargetRef.Namespace + "/" + endpoint.TargetRef.Name
-		npkeys := cont.netPolEgressPods.GetObjForPod(podkey)
-		ps := make(map[string]bool)
-		for _, npkey := range npkeys {
-			cont.queueNetPolUpdateByKey(npkey)
-		}
-		// Process if the  any matching namedport wildcard policy is present
-		// ignore np already processed policies
-		cont.queueMatchingNamedNp(ps, podkey)
-	}
-}
-
 func getServiceKey(endPointSlice *discovery.EndpointSlice) (string, bool) {
-	serviceName, ok := endPointSlice.Labels[discovery.LabelServiceName]
-	if !ok {
+	serviceName := endPointSlice.Labels[discovery.LabelServiceName]
+	if serviceName == "" {
 		return "", false
 	}
 	return endPointSlice.ObjectMeta.Namespace + "/" + serviceName, true
-}
-
-func getServiceNameAndNs(endPointSlice *discovery.EndpointSlice) (string, string, bool) {
-	serviceName, ok := endPointSlice.Labels[discovery.LabelServiceName]
-	if !ok {
-		return "", "", false
-	}
-	return serviceName, endPointSlice.ObjectMeta.Namespace, true
 }
 
 func (seps *serviceEndpointSlice) UpdateServicesForNode(nodename string) {
