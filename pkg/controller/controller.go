@@ -69,25 +69,26 @@ type AciController struct {
 
 	unitTestMode bool
 
-	podQueue               workqueue.RateLimitingInterface
-	netPolQueue            workqueue.RateLimitingInterface
-	qosQueue               workqueue.RateLimitingInterface
-	serviceQueue           workqueue.RateLimitingInterface
-	snatQueue              workqueue.RateLimitingInterface
-	netflowQueue           workqueue.RateLimitingInterface
-	erspanQueue            workqueue.RateLimitingInterface
-	snatNodeInfoQueue      workqueue.RateLimitingInterface
-	rdConfigQueue          workqueue.RateLimitingInterface
-	istioQueue             workqueue.RateLimitingInterface
-	nodeFabNetAttQueue     workqueue.RateLimitingInterface
-	netFabConfigQueue      workqueue.RateLimitingInterface
-	nadVlanMapQueue        workqueue.RateLimitingInterface
-	fabricVlanPoolQueue    workqueue.RateLimitingInterface
-	netFabL3ConfigQueue    workqueue.RateLimitingInterface
-	remIpContQueue         workqueue.RateLimitingInterface
-	hppQueue               workqueue.RateLimitingInterface
-	epgDnCacheUpdateQueue  workqueue.RateLimitingInterface
-	aaepMonitorConfigQueue workqueue.RateLimitingInterface
+	podQueue                 workqueue.RateLimitingInterface
+	netPolQueue              workqueue.RateLimitingInterface
+	qosQueue                 workqueue.RateLimitingInterface
+	serviceQueue             workqueue.RateLimitingInterface
+	snatQueue                workqueue.RateLimitingInterface
+	netflowQueue             workqueue.RateLimitingInterface
+	erspanQueue              workqueue.RateLimitingInterface
+	snatNodeInfoQueue        workqueue.RateLimitingInterface
+	rdConfigQueue            workqueue.RateLimitingInterface
+	istioQueue               workqueue.RateLimitingInterface
+	nodeFabNetAttQueue       workqueue.RateLimitingInterface
+	netFabConfigQueue        workqueue.RateLimitingInterface
+	nadVlanMapQueue          workqueue.RateLimitingInterface
+	fabricVlanPoolQueue      workqueue.RateLimitingInterface
+	netFabL3ConfigQueue      workqueue.RateLimitingInterface
+	remIpContQueue           workqueue.RateLimitingInterface
+	hppQueue                 workqueue.RateLimitingInterface
+	epgDnCacheUpdateQueue    workqueue.RateLimitingInterface
+	aaepMonitorConfigQueue   workqueue.RateLimitingInterface
+	endpointSlicePolicyQueue workqueue.RateLimitingInterface
 
 	namespaceIndexer                     cache.Indexer
 	namespaceInformer                    cache.Controller
@@ -143,6 +144,10 @@ type AciController struct {
 
 	indexMutex sync.Mutex
 	hppMutex   sync.Mutex
+	// A policy render holds this from Service cache reads through recording
+	// its Service dependencies. Change callbacks take it before collecting
+	// consumers so they can requeue a policy that rendered the old frontend.
+	serviceAugmentMutex sync.Mutex
 
 	configuredPodNetworkIps *netIps
 	podNetworkIps           *netIps
@@ -158,12 +163,17 @@ type AciController struct {
 	netPolIngressPods *index.PodSelectorIndex
 	// index of pods matched by network policy egress rules
 	netPolEgressPods *index.PodSelectorIndex
-	// index of IP addresses contained in endpoints objects
+	// Representative backend IP to the Services it can nominate for augmentation.
 	endpointsIpIndex cidranger.Ranger
-	// index of service target ports
-	targetPortIndex map[string]*portIndexEntry
-	// index of services with named target ports
-	namedPortServiceIndex map[string]*namedPortServiceIndexEntry
+	// Service candidate index keyed by protocol and numeric or named target.
+	targetPortIndex map[string]targetSourcesByService
+	// Last published Service association of each slice, used on relabel or deletion.
+	endpointSliceServiceKeys map[string]string
+	// Published EndpointSlice resolutions and representatives by Service.
+	namedPortServiceIndex map[string]namedPortServiceIndexEntry
+	// Set of services that have named targets.
+	// Candidates for ranges that can cover several numbers of a named target during service augmentation.
+	namedTargetServices map[string]bool
 	// index of ip blocks referenced by network policy egress rules
 	netPolSubnetIndex cidranger.Ranger
 	// index of pods matched by erspan policies
@@ -198,12 +208,20 @@ type AciController struct {
 	stopCh              <-chan struct{}
 	//index of containerportname to ctrPortNameEntry
 	ctrPortNameCache map[string]*ctrPortNameEntry
-	// named networkPolicies
+	// Policies with named egress ports for direct Pod rules.
 	nmPortNp map[string]bool
+	// Policies eligible for by-port Service augmentation have an egress rule
+	// with an explicit port and either an empty To or a 0.0.0.0/0 IPBlock.
+	byPortEgressPolicies map[string]bool
 	//maps network policy hash to hpp (HPP-optimization, APIC path)
 	hppOptRef map[string]hppOptReference
 	//maps network policy hash to hpp CR (HPP-Direct path)
 	hppDirRef map[string]hppDirReference
+	// Reverse dependencies for withdrawing a rendered Service permit after
+	// its original candidate match disappears.
+	serviceAugmentApicRefs   map[string]map[string]bool // guarded by indexMutex
+	serviceAugmentDirectRefs map[string]map[string]bool // guarded by hppMutex
+	serviceAugmentLegacy     map[string]map[string]bool // policy key to Service keys, guarded by indexMutex
 	// remoteIpCache maps RIC name (peer-selector hash) to sorted resolved IPs
 	remoteIpCache map[string][]string
 	// ricRefCount maps RIC name to the set of hppNames that reference it
@@ -302,18 +320,20 @@ type globalVlanConfig struct {
 // hppOptReference is the HPP-optimization (APIC) mode cache entry.
 // Keyed by aciNameForKey("np", CreateHashFromNetPol(np)).
 type hppOptReference struct {
-	RefCount uint              `json:"ref-count,omitempty"`
-	Npkeys   []string          `json:"npkeys,omitempty"`
-	HppObj   apicapi.ApicSlice `json:"hpp-obj,omitempty"`
+	RefCount    uint              `json:"ref-count,omitempty"`
+	Npkeys      []string          `json:"npkeys,omitempty"`
+	HppObj      apicapi.ApicSlice `json:"hpp-obj,omitempty"`
+	ServiceKeys map[string]bool   `json:"-"`
 }
 
 // hppDirReference is the HPP-Direct (CR) mode cache entry.
 // Keyed by aciNameForKey("np", CreateCanonicalHashFromNetPol(np)).
 type hppDirReference struct {
-	RefCount uint              `json:"ref-count,omitempty"`
-	Npkeys   []string          `json:"npkeys,omitempty"`
-	HppCr    hppv1.HostprotPol `json:"hpp-cr,omitempty"`
-	RicNames map[string]bool   `json:"-"` // set of RIC names referenced by rules
+	RefCount    uint              `json:"ref-count,omitempty"`
+	Npkeys      []string          `json:"npkeys,omitempty"`
+	HppCr       hppv1.HostprotPol `json:"hpp-cr,omitempty"`
+	RicNames    map[string]bool   `json:"-"` // set of RIC names referenced by rules
+	ServiceKeys map[string]bool   `json:"-"`
 }
 
 type DelayedEpSlice struct {
@@ -355,54 +375,56 @@ type ipIndexEntry struct {
 	keys  map[string]bool
 }
 
-type targetPort struct {
-	proto v1.Protocol
-	// portServiceMap maps a resolved numeric port number to the set of
-	// service keys whose endpoints resolve the named port to that number.
-	// eg.: {80: {"default/svc1": true, "default/svc2": true}, 8080: {"default/svc3": true}}
-	portServiceMap map[int]map[string]bool
+// targetPortSources tracks Service declarations and slice resolutions independently.
+// A numeric Service declaration supplies a -num- key when no usable slice
+// backend is published. It also lets a policy range covering both old and new
+// backend numbers find the Service during a targetPort rollout. Slices supply a
+// numeric key only when their numbers agree, and the range fallback scans only
+// Services with named targets.
+type targetPortSources uint8
+
+const (
+	targetPortFromService targetPortSources = 1 << iota
+	targetPortFromSlice
+)
+
+// targetSourcesByService maps each Service key to the sources of a target key.
+type targetSourcesByService map[string]targetPortSources
+
+// portNameProtocol identifies a Service port or a named Pod container port.
+// An empty slice port name matches only an unnamed Service port.
+type portNameProtocol struct {
+	name     string
+	protocol v1.Protocol
 }
 
-// portIndexEntry is an entry in the targetPortIndex, keyed by a port
-// specification string (e.g. "tcp-name-http" or "tcp-num-80"). It tracks
-// which services have resolved endpoints to specific numeric ports for
-// this port spec, and which network policies reference it.
-type portIndexEntry struct {
-	portMapping       targetPort
-	networkPolicyKeys map[string]bool
+type servicePolicyRepresentative struct {
+	podKey string
+	ips    []string
 }
 
-// hasServiceKeys returns true if any per-port inner map contains
-// at least one service key.
-func (e *portIndexEntry) hasServiceKeys() bool {
-	for _, svcKeys := range e.portMapping.portServiceMap {
-		if len(svcKeys) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// removeServiceKey removes a service key from all per-port inner
-// maps. If an inner map becomes empty it is set to nil so the port
-// number itself is preserved (it may still be needed by NP tracking).
-func (e *portIndexEntry) removeServiceKey(key string) {
-	for p, svcKeys := range e.portMapping.portServiceMap {
-		if svcKeys != nil {
-			delete(svcKeys, key)
-			if len(svcKeys) == 0 {
-				e.portMapping.portServiceMap[p] = nil
-			}
-		}
-	}
-}
-
+// One slice contributes its backend port number and the Pod port names common
+// to its endpoints. A Pod port name covers the Service port when it is
+// present in every slice in resolvedPortBySlice.
 type namedPortServiceIndexPort struct {
-	targetPortName string
-	resolvedPorts  map[int]bool
+	// EndpointSlice key to resolved backend port number. Includes every
+	// reconciled slice with a backend for this Service port name and protocol,
+	// even when the slice contributes no Pod port names.
+	resolvedPortBySlice map[string]int
+	// Pod port name to resolved backend port number to contributing slice keys.
+	sliceKeysByPodPortName map[string]map[int]map[string]bool
 }
 
-type namedPortServiceIndexEntry map[string]*namedPortServiceIndexPort
+type namedPortServiceIndexEntry struct {
+	ports           map[portNameProtocol]*namedPortServiceIndexPort
+	representatives map[string]servicePolicyRepresentative // Keyed by slice.
+}
+
+type servicePolicyChange struct {
+	serviceKey            string
+	representativeIPs     map[string]bool
+	representativePodKeys map[string]bool
+}
 
 type portRangeSnat struct {
 	start int
@@ -460,7 +482,7 @@ type ServiceEndPointType interface {
 	GetnodesMetadata(key string, service *v1.Service, nodeMap map[string]*metadata.ServiceEndpoint)
 	SetServiceApicObject(aobj apicapi.ApicObject, service *v1.Service) bool
 	SetNpServiceAugmentForService(servicekey string, service *v1.Service, prs *portRemoteSubnet,
-		portAugments map[string]*portServiceAugment, subnetIndex cidranger.Ranger, logger *logrus.Entry)
+		portAugments map[string]*portServiceAugment, subnetIndex cidranger.Ranger, logger *logrus.Entry) (bool, bool)
 }
 
 type serviceEndpointSlice struct {
@@ -544,6 +566,9 @@ func NewController(config *ControllerConfig, env Environment, log *logrus.Logger
 		hppQueue:               createQueue("hostprotPol"),
 		epgDnCacheUpdateQueue:  createQueue("epgDnCache"),
 		aaepMonitorConfigQueue: createQueue("aaepepgmap"),
+
+		endpointSlicePolicyQueue: createQueue("endpointSlicePolicy"),
+
 		syncQueue: workqueue.NewNamedRateLimitingQueue(
 			&workqueue.BucketRateLimiter{
 				Limiter: rate.NewLimiter(rate.Limit(10), int(100)),
@@ -554,6 +579,9 @@ func NewController(config *ControllerConfig, env Environment, log *logrus.Logger
 		serviceIps:              ipam.NewIpCache(),
 		staticServiceIps:        newNetIps(),
 		nodeServiceIps:          newNetIps(),
+
+		endpointSliceServiceKeys: make(map[string]string),
+		namedTargetServices:      make(map[string]bool),
 
 		nodeACIPod:       make(map[string]aciPodAnnot),
 		nodeACIPodAnnot:  make(map[string]aciPodAnnot),
@@ -1005,13 +1033,15 @@ func (cont *AciController) Run(stopCh <-chan struct{}) {
 		// updates
 		cont.log.Debug("Starting checkpoint")
 		var chans []chan struct{}
+		var slicesDone chan struct{}
 		qs := make([]workqueue.RateLimitingInterface, 0)
 		_, ok := cont.env.(*K8sEnvironment)
 		if ok {
 			qs = []workqueue.RateLimitingInterface{cont.podQueue}
 			if !cont.isCNOEnabled() {
 				if !cont.config.DisableHppRendering {
-					qs = append(qs, cont.netPolQueue)
+					slicesDone = make(chan struct{})
+					cont.endpointSlicePolicyQueue.Add(slicesDone)
 				}
 				if cont.config.EnableHppDirect {
 					qs = append(qs, cont.remIpContQueue, cont.hppQueue)
@@ -1026,6 +1056,13 @@ func (cont *AciController) Run(stopCh <-chan struct{}) {
 			c := make(chan struct{})
 			chans = append(chans, c)
 			q.Add(c)
+		}
+		if slicesDone != nil {
+			// Slice reconciliation can enqueue NetworkPolicies before it reaches its marker.
+			<-slicesDone
+			policiesDone := make(chan struct{})
+			chans = append(chans, policiesDone)
+			cont.netPolQueue.Add(policiesDone)
 		}
 		for _, c := range chans {
 			<-c
