@@ -47,7 +47,10 @@ const DefaultServiceContractScope = "context"
 // Default service ext subnet scope - enable shared security
 const DefaultServiceExtSubNetShared = false
 
-const endpointSliceServiceIndex = "service"
+const (
+	endpointSliceServiceIndex = "service"
+	endpointSliceAddressIndex = "address"
+)
 
 func (cont *AciController) initEndpointSliceInformerFromClient(
 	kubeClient kubernetes.Interface) {
@@ -79,6 +82,21 @@ func (cont *AciController) initEndpointSliceInformerBase(listWatch *cache.ListWa
 					return nil, nil
 				}
 				return []string{key}, nil
+			},
+			endpointSliceAddressIndex: func(obj interface{}) ([]string, error) {
+				slice := obj.(*discovery.EndpointSlice)
+				if _, valid := getServiceKey(slice); !valid {
+					return nil, nil
+				}
+				addresses := make([]string, 0, len(slice.Endpoints))
+				for _, endpoint := range slice.Endpoints {
+					for _, address := range endpoint.Addresses {
+						if ip := net.ParseIP(address); ip != nil {
+							addresses = append(addresses, ip.String())
+						}
+					}
+				}
+				return addresses, nil
 			},
 		},
 	)
@@ -2612,13 +2630,77 @@ type endpointSlicePolicyPort struct {
 	podPortNames       map[string]bool
 }
 
-// buildEndpointSlicePolicy finds the Pod port names common to each slice port
-// and picks a representative endpoint for policy discovery. It returns true
-// to retry when a referenced Pod cannot yet be resolved.
-func (cont *AciController) buildEndpointSlicePolicy(slice *discovery.EndpointSlice) (map[portNameProtocol]endpointSlicePolicyPort, servicePolicyRepresentative, bool) {
-	var representative servicePolicyRepresentative
+// podsByIP returns the nonterminal Pods indexed under a canonical IP address.
+func (cont *AciController) podsByIP(address string) []interface{} {
+	if cont.podIndexer == nil {
+		return nil
+	}
+	pods, err := cont.podIndexer.ByIndex(podIPIndex, address)
+	if err != nil {
+		cont.log.WithError(err).Error("Could not look up Pods by endpoint IP")
+		return nil
+	}
+	return pods
+}
+
+// podForEndpoint requires all canonical endpoint IPs to identify the same Pod.
+// Check any supplied TargetRef even for a single match because a slice can
+// still list an IP after that address has been assigned to a different Pod.
+func (cont *AciController) podForEndpoint(endpointIPs []string, ref *v1.ObjectReference) *v1.Pod {
+	var pod *v1.Pod
+	for _, address := range endpointIPs {
+		matches := cont.podsByIP(address)
+		var match *v1.Pod
+		switch len(matches) {
+		case 0:
+			return nil
+		case 1:
+			match = matches[0].(*v1.Pod)
+		default:
+			match = referencedHostNetworkPod(matches, ref)
+			if match == nil {
+				return nil
+			}
+		}
+		if pod == nil {
+			pod = match
+		} else if pod.UID != match.UID || pod.Namespace != match.Namespace || pod.Name != match.Name {
+			return nil
+		}
+	}
+	if pod != nil && ref != nil {
+		if (ref.Kind != "" && ref.Kind != "Pod") || (ref.UID != "" && ref.UID != pod.UID) ||
+			(ref.Namespace != "" && ref.Namespace != pod.Namespace) || (ref.Name != "" && ref.Name != pod.Name) {
+			return nil
+		}
+	}
+	return pod
+}
+
+// referencedHostNetworkPod uses TargetRef to distinguish Pods sharing a node IP
+// only when every claimant is a host-network Pod.
+func referencedHostNetworkPod(matches []interface{}, ref *v1.ObjectReference) *v1.Pod {
+	if ref == nil || ref.Kind != "Pod" || ref.Namespace == "" || ref.Name == "" {
+		return nil
+	}
+	var referencedPod *v1.Pod
+	for _, obj := range matches {
+		pod := obj.(*v1.Pod)
+		if !pod.Spec.HostNetwork {
+			return nil
+		}
+		if pod.Namespace == ref.Namespace && pod.Name == ref.Name {
+			referencedPod = pod
+		}
+	}
+	return referencedPod
+}
+
+// buildEndpointSlicePolicy reads backend port numbers and representative IPs
+// from the EndpointSlice. Pod lookups supply the Pod's port names.
+func (cont *AciController) buildEndpointSlicePolicy(slice *discovery.EndpointSlice) (map[portNameProtocol]endpointSlicePolicyPort, []string) {
 	if len(slice.Endpoints) == 0 {
-		return nil, representative, false
+		return nil, nil
 	}
 
 	computedSlicePorts := make(map[portNameProtocol]endpointSlicePolicyPort)
@@ -2636,55 +2718,35 @@ func (cont *AciController) buildEndpointSlicePolicy(slice *discovery.EndpointSli
 		}
 	}
 	if len(computedSlicePorts) == 0 {
-		return nil, representative, false
+		return nil, nil
 	}
 
+	var representativeIPs []string
+	endpointIPs := make([]string, 0, 1)
 	for i, endpoint := range slice.Endpoints {
+		endpointIPs = endpointIPs[:0]
+		for _, address := range endpoint.Addresses {
+			if ip := net.ParseIP(address); ip != nil {
+				endpointIPs = append(endpointIPs, ip.String())
+			}
+		}
 		var declaredPodPorts map[portNameProtocol]int
-		var podKey string
-		if ref := endpoint.TargetRef; ref != nil && ref.Kind == "Pod" && ref.Namespace != "" && ref.Name != "" {
-			podKey = ref.Namespace + "/" + ref.Name
-			obj, exists, err := cont.podIndexer.GetByKey(podKey)
-			if err != nil || !exists {
-				logger := cont.log.WithFields(logrus.Fields{
-					"endpointSlice": slice.Namespace + "/" + slice.Name,
-					"pod":           podKey,
-				})
-				if err != nil {
-					logger.WithError(err).Error("Could not look up Pod for EndpointSlice policy reconciliation")
-				} else {
-					logger.Debug("Retrying EndpointSlice policy reconciliation while Pod is absent from cache")
-				}
-				return nil, servicePolicyRepresentative{}, true
-			}
-			pod := obj.(*v1.Pod)
-			if ref.UID != "" && ref.UID != pod.UID {
-				cont.log.WithFields(logrus.Fields{
-					"endpointSlice": slice.Namespace + "/" + slice.Name,
-					"pod":           podKey,
-					"targetRefUID":  ref.UID,
-					"cachedPodUID":  pod.UID,
-				}).Debug("Retrying EndpointSlice policy reconciliation because the Pod UID differs from TargetRef")
-				return nil, servicePolicyRepresentative{}, true
-			}
+		if pod := cont.podForEndpoint(endpointIPs, endpoint.TargetRef); pod != nil {
 			declaredPodPorts = podServicePortDeclarations(pod)
 		}
-		if len(representative.ips) == 0 {
-			for _, address := range endpoint.Addresses {
-				if ip := net.ParseIP(address); ip != nil {
-					canonical := ip.String()
-					if !slices.Contains(representative.ips, canonical) {
-						representative.ips = append(representative.ips, canonical)
-					}
+		// A representative IP can identify the Service for IPBlock policies
+		// even when no Pod matches the endpoint.
+		if len(representativeIPs) == 0 {
+			for _, address := range endpointIPs {
+				if !slices.Contains(representativeIPs, address) {
+					representativeIPs = append(representativeIPs, address)
 				}
-			}
-			if len(representative.ips) != 0 {
-				representative.podKey = podKey
 			}
 		}
 
-		// Slice ports apply to all endpoints. Every endpoint must declare the
-		// Pod port name at this backend number and protocol.
+		// A slice port applies to every endpoint. Contribute a Pod port name
+		// only if every endpoint resolves to a Pod declaring that name at the
+		// slice's backend number and protocol.
 		for portKey, computedSlicePort := range computedSlicePorts {
 			if i == 0 {
 				for declaration, declaredPortNumber := range declaredPodPorts {
@@ -2701,10 +2763,10 @@ func (cont *AciController) buildEndpointSlicePolicy(slice *discovery.EndpointSli
 			}
 		}
 	}
-	if len(representative.ips) == 0 {
-		return nil, representative, false
+	if len(representativeIPs) == 0 {
+		return nil, nil
 	}
-	return computedSlicePorts, representative, false
+	return computedSlicePorts, representativeIPs
 }
 
 func setSlicePortNameContribution(sliceKeysByPortNumber map[int]map[string]bool, resolvedPortNumber int, sliceKey string, add bool) {
@@ -2806,7 +2868,7 @@ func replaceSlicePolicyPort(sliceKey string, portKey portNameProtocol, indexedPo
 // replaceEndpointSlicePolicyLocked applies one slice's contributions and
 // returns representatives for policy discovery and whether port facts changed.
 func (cont *AciController) replaceEndpointSlicePolicyLocked(serviceKey, sliceKey string,
-	computedSlicePorts map[portNameProtocol]endpointSlicePolicyPort, newRepresentative servicePolicyRepresentative) (servicePolicyChange, bool) {
+	computedSlicePorts map[portNameProtocol]endpointSlicePolicyPort, newRepresentativeIPs []string) (servicePolicyChange, bool) {
 	serviceIndexEntry := cont.namedPortServiceIndex[serviceKey]
 	withdrawals := make(map[slicePolicyTarget]struct{})
 	additions := make(map[slicePolicyTarget]struct{})
@@ -2856,26 +2918,26 @@ func (cont *AciController) replaceEndpointSlicePolicyLocked(serviceKey, sliceKey
 	// Use surviving representatives to find policies that may gain a first
 	// Service permit after a backend is removed.
 	change := cont.servicePolicyChangeLocked(serviceKey, sliceKey)
-	oldRepresentative := serviceIndexEntry.representatives[sliceKey]
-	for _, ip := range oldRepresentative.ips {
-		if !change.representativeIPs[ip] && !slices.Contains(newRepresentative.ips, ip) {
+	oldRepresentativeIPs := serviceIndexEntry.representatives[sliceKey]
+	for _, ip := range oldRepresentativeIPs {
+		if !change.representativeIPs[ip] && !slices.Contains(newRepresentativeIPs, ip) {
 			cont.updateIpIndexEntry(cont.endpointsIpIndex, ip, serviceKey, false)
 		}
 	}
-	for _, ip := range newRepresentative.ips {
-		if !change.representativeIPs[ip] && !slices.Contains(oldRepresentative.ips, ip) {
+	for _, ip := range newRepresentativeIPs {
+		if !change.representativeIPs[ip] && !slices.Contains(oldRepresentativeIPs, ip) {
 			cont.updateIpIndexEntry(cont.endpointsIpIndex, ip, serviceKey, true)
 		}
 	}
-	change.addRepresentative(oldRepresentative)
-	change.addRepresentative(newRepresentative)
+	change.addRepresentativeIPs(oldRepresentativeIPs)
+	change.addRepresentativeIPs(newRepresentativeIPs)
 	if len(computedSlicePorts) == 0 {
 		delete(serviceIndexEntry.representatives, sliceKey)
 	} else {
 		if serviceIndexEntry.representatives == nil {
-			serviceIndexEntry.representatives = make(map[string]servicePolicyRepresentative)
+			serviceIndexEntry.representatives = make(map[string][]string)
 		}
-		serviceIndexEntry.representatives[sliceKey] = newRepresentative
+		serviceIndexEntry.representatives[sliceKey] = newRepresentativeIPs
 	}
 	if len(serviceIndexEntry.ports) == 0 {
 		delete(cont.namedPortServiceIndex, serviceKey)
@@ -2885,11 +2947,8 @@ func (cont *AciController) replaceEndpointSlicePolicyLocked(serviceKey, sliceKey
 	return change, portsChanged
 }
 
-func (change *servicePolicyChange) addRepresentative(representative servicePolicyRepresentative) {
-	if representative.podKey != "" {
-		change.representativePodKeys[representative.podKey] = true
-	}
-	for _, ip := range representative.ips {
+func (change *servicePolicyChange) addRepresentativeIPs(addresses []string) {
+	for _, ip := range addresses {
 		change.representativeIPs[ip] = true
 	}
 }
@@ -2898,20 +2957,19 @@ func (change *servicePolicyChange) addRepresentative(representative servicePolic
 // Pass a slice key to exclude its representative during a replacement.
 func (cont *AciController) servicePolicyChangeLocked(serviceKey, excludedSliceKey string) servicePolicyChange {
 	change := servicePolicyChange{
-		serviceKey:            serviceKey,
-		representativeIPs:     make(map[string]bool),
-		representativePodKeys: make(map[string]bool),
+		serviceKey:        serviceKey,
+		representativeIPs: make(map[string]bool),
 	}
-	for sliceKey, representative := range cont.namedPortServiceIndex[serviceKey].representatives {
+	for sliceKey, addresses := range cont.namedPortServiceIndex[serviceKey].representatives {
 		if sliceKey != excludedSliceKey {
-			change.addRepresentative(representative)
+			change.addRepresentativeIPs(addresses)
 		}
 	}
 	return change
 }
 
 // reconcileEndpointSlicePolicy publishes the latest slice contribution or
-// withdraws it on deletion. It returns true to retry with prior facts intact.
+// withdraws it when the slice disappears or stops contributing usable backends.
 func (cont *AciController) reconcileEndpointSlicePolicy(sliceKey string) bool {
 	obj, exists, err := cont.endpointSliceIndexer.GetByKey(sliceKey)
 	if err != nil {
@@ -2921,15 +2979,11 @@ func (cont *AciController) reconcileEndpointSlicePolicy(sliceKey string) bool {
 	}
 	var newServiceKey string
 	var computedSlicePorts map[portNameProtocol]endpointSlicePolicyPort
-	var representative servicePolicyRepresentative
+	var representativeIPs []string
 	if exists {
 		slice := obj.(*discovery.EndpointSlice)
 		if serviceKey, valid := getServiceKey(slice); valid {
-			var retry bool
-			computedSlicePorts, representative, retry = cont.buildEndpointSlicePolicy(slice)
-			if retry {
-				return true
-			}
+			computedSlicePorts, representativeIPs = cont.buildEndpointSlicePolicy(slice)
 			if len(computedSlicePorts) != 0 {
 				newServiceKey = serviceKey
 			}
@@ -2941,14 +2995,14 @@ func (cont *AciController) reconcileEndpointSlicePolicy(sliceKey string) bool {
 	changes := make([]servicePolicyChange, 0, 2)
 	portsChanged := false
 	if oldServiceKey != "" && oldServiceKey != newServiceKey {
-		change, changed := cont.replaceEndpointSlicePolicyLocked(oldServiceKey, sliceKey, nil, servicePolicyRepresentative{})
+		change, changed := cont.replaceEndpointSlicePolicyLocked(oldServiceKey, sliceKey, nil, nil)
 		changes = append(changes, change)
 		portsChanged = changed
 	}
 	if newServiceKey == "" {
 		delete(cont.endpointSliceServiceKeys, sliceKey)
 	} else {
-		change, changed := cont.replaceEndpointSlicePolicyLocked(newServiceKey, sliceKey, computedSlicePorts, representative)
+		change, changed := cont.replaceEndpointSlicePolicyLocked(newServiceKey, sliceKey, computedSlicePorts, representativeIPs)
 		changes = append(changes, change)
 		portsChanged = portsChanged || changed
 		cont.endpointSliceServiceKeys[sliceKey] = newServiceKey
@@ -3105,8 +3159,8 @@ func (cont *AciController) endpointSliceUpdated(oldobj, newobj interface{}) {
 func (cont *AciController) doendpointSliceUpdated(oldendpointslice *discovery.EndpointSlice,
 	newendpointslice *discovery.EndpointSlice) {
 	// A Service frontend permit depends on which backend addresses and ports
-	// the policy allows. The slice also supplies the Pod references used to
-	// resolve named ports.
+	// the policy allows. Addresses and Pod references also affect named-port
+	// resolution.
 	if oldendpointslice.UID != newendpointslice.UID ||
 		oldendpointslice.Labels[discovery.LabelServiceName] != newendpointslice.Labels[discovery.LabelServiceName] ||
 		!reflect.DeepEqual(oldendpointslice.Ports, newendpointslice.Ports) ||

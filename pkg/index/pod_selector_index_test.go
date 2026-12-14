@@ -751,3 +751,114 @@ func TestPodIndexLegacyHashCallbackCompatibility(t *testing.T) {
 		t.Fatalf("UpdatePod compatibility: hash calls=%d Pod callbacks=%d", hashCalls, podCallbacks)
 	}
 }
+
+func TestPodIndexFilterPodUpdates(t *testing.T) {
+	for _, hashSource := range []string{"configured", "supplied"} {
+		t.Run(hashSource, func(t *testing.T) {
+			si, running := newPodHashTestIndex(t)
+			si.SetPodFilter(func(p *v1.Pod) bool { return p.Status.Phase == v1.PodRunning })
+			si.SetPodHashFunc(func(*v1.Pod) string { return "unchanged" })
+			var callbacks []string
+			si.SetObjUpdateCallback(func(key string) {
+				si.GetPodForObj(key)
+				callbacks = append(callbacks, key)
+			})
+			updatePod := func(p *v1.Pod) bool {
+				if hashSource == "configured" {
+					return si.UpdatePodNoCallback(p)
+				}
+				updated, keys := si.UpdatePodNoCallbackWithHash(p, "unchanged")
+				requirePodHashKeys(t, keys, callbacks)
+				return updated
+			}
+			const podKey = "testns/testpod"
+			wantKeys := []string{"testns/a", "testns/all"}
+			running.Status.Phase = v1.PodRunning
+			if !updatePod(running) {
+				t.Fatal("an eligible Pod should acquire membership")
+			}
+			requirePodHashKeys(t, si.GetObjForPod(podKey), wantKeys)
+			requirePodHashKeys(t, callbacks, wantKeys)
+
+			callbacks = nil
+			terminal := running.DeepCopy()
+			terminal.Status.Phase = v1.PodSucceeded
+			if !updatePod(terminal) {
+				t.Fatal("an ineligible Pod should lose membership")
+			}
+			requirePodHashKeys(t, si.GetObjForPod(podKey), nil)
+			for _, key := range wantKeys {
+				requirePodHashKeys(t, si.GetPodForObj(key), nil)
+			}
+			requirePodHashKeys(t, callbacks, wantKeys)
+
+			callbacks = nil
+			if updatePod(terminal) || len(callbacks) != 0 {
+				t.Fatal("an unchanged ineligible Pod should not trigger updates")
+			}
+		})
+	}
+}
+
+func TestPodIndexFilterSelectorRebuilds(t *testing.T) {
+	podStore := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	namespaceStore := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	objectStore := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	si := NewPodSelectorIndex(logrus.New(), podStore, namespaceStore, objectStore,
+		cache.MetaNamespaceKeyFunc, func(obj interface{}) []PodSelector {
+			return obj.(*TestKubeObj).selector
+		})
+	si.SetPodFilter(func(p *v1.Pod) bool { return p.Status.Phase == v1.PodRunning })
+	requireStoreUpdate := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const nsName = "testns"
+	running := pod(nsName, "running", nil)
+	running.Status.Phase = v1.PodRunning
+	completed := pod(nsName, "completed", nil)
+	completed.Status.Phase = v1.PodSucceeded
+	requireStoreUpdate(podStore.Add(running))
+	requireStoreUpdate(podStore.Add(completed))
+	ns := namespace(nsName, nil)
+	requireStoreUpdate(namespaceStore.Add(ns))
+
+	selector := PodSelector{
+		NsSelector:  labels.SelectorFromSet(labels.Set{"selected": "yes"}),
+		PodSelector: labels.Everything(),
+	}
+	early := testObj(nsName, "early", []PodSelector{selector})
+	requireStoreUpdate(objectStore.Add(early))
+	si.UpdateSelectorObj(early)
+	requirePodHashKeys(t, si.GetPodForObj("testns/early"), nil)
+
+	selectedNS := namespace(nsName, map[string]string{"selected": "yes"})
+	requireStoreUpdate(namespaceStore.Update(selectedNS))
+	si.UpdateNamespace(selectedNS)
+	requirePodHashKeys(t, si.GetPodForObj("testns/early"), []string{"testns/running"})
+
+	late := testObj(nsName, "late", []PodSelector{selector})
+	requireStoreUpdate(objectStore.Add(late))
+	si.UpdateSelectorObj(late)
+	requirePodHashKeys(t, si.GetPodForObj("testns/late"), []string{"testns/running"})
+	requirePodHashKeys(t, si.GetObjForPod("testns/completed"), nil)
+
+	// Rebuild selector matches after the terminal phase reaches the informer
+	// store and before the Pod callback updates selector membership.
+	terminal := running.DeepCopy()
+	terminal.Status.Phase = v1.PodFailed
+	requireStoreUpdate(podStore.Update(terminal))
+	si.UpdateSelectorObj(late)
+	requirePodHashKeys(t, si.GetPodForObj("testns/late"), nil)
+
+	requireStoreUpdate(namespaceStore.Update(ns))
+	si.UpdateNamespace(ns)
+	requireStoreUpdate(namespaceStore.Update(selectedNS))
+	si.UpdateNamespace(selectedNS)
+	requirePodHashKeys(t, si.GetPodForObj("testns/early"), nil)
+	requirePodHashKeys(t, si.GetPodForObj("testns/late"), nil)
+	requirePodHashKeys(t, si.GetObjForPod("testns/running"), nil)
+}

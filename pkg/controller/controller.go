@@ -398,11 +398,6 @@ type portNameProtocol struct {
 	protocol v1.Protocol
 }
 
-type servicePolicyRepresentative struct {
-	podKey string
-	ips    []string
-}
-
 // One slice contributes its backend port number and the Pod port names common
 // to its endpoints. A Pod port name covers the Service port when it is
 // present in every slice in resolvedPortBySlice.
@@ -417,13 +412,12 @@ type namedPortServiceIndexPort struct {
 
 type namedPortServiceIndexEntry struct {
 	ports           map[portNameProtocol]*namedPortServiceIndexPort
-	representatives map[string]servicePolicyRepresentative // Keyed by slice.
+	representatives map[string][]string // Slice key to one backend's IPs for policy discovery.
 }
 
 type servicePolicyChange struct {
-	serviceKey            string
-	representativeIPs     map[string]bool
-	representativePodKeys map[string]bool
+	serviceKey        string
+	representativeIPs map[string]bool
 }
 
 type portRangeSnat struct {

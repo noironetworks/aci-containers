@@ -870,6 +870,17 @@ func publishServicePolicyTestSlice(t *testing.T, cont *testAciController, slice 
 	assert.False(ingressLifecycleFatalT{t}, cont.reconcileEndpointSlicePolicy(slice.Namespace+"/"+slice.Name), "complete slice must publish without retry")
 }
 
+func reconcileQueuedServicePolicySlice(t *testing.T, cont *testAciController, sliceKey string) {
+	t.Helper()
+	assert.Equal(ingressLifecycleFatalT{t}, 1, cont.endpointSlicePolicyQueue.Len())
+	key, shutdown := cont.endpointSlicePolicyQueue.Get()
+	assert.False(ingressLifecycleFatalT{t}, shutdown)
+	defer cont.endpointSlicePolicyQueue.Done(key)
+	assert.Equal(ingressLifecycleFatalT{t}, sliceKey, key)
+	assert.False(ingressLifecycleFatalT{t}, cont.reconcileEndpointSlicePolicy(sliceKey))
+	cont.endpointSlicePolicyQueue.Forget(key)
+}
+
 func TestLoadBalancerStatusRetryPreservesCachedService(t *testing.T) {
 	cont := newServicePolicyTestController(t, "legacy")
 	cont.config.StaticServiceIpPool = []ipam.IpRange{{
@@ -1022,11 +1033,9 @@ func TestServiceNamedTargetPortUpdate(t *testing.T) {
 	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Update(incompleteRef))
 	cont.endpointSliceUpdated(updatedSlice, incompleteRef)
 	assert.False(t, cont.reconcileEndpointSlicePolicy(sliceKey))
-	assert.NotContains(t, cont.targetPortIndex, "TCP-name-https-port")
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-https-port"][svcKey])
 	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-num-9090"][svcKey])
-	representative := cont.namedPortServiceIndex[svcKey].representatives[sliceKey]
-	assert.Empty(t, representative.podKey)
-	assert.Equal(t, []string{"10.1.1.10"}, representative.ips)
+	assert.Equal(t, []string{"10.1.1.10"}, cont.namedPortServiceIndex[svcKey].representatives[sliceKey])
 }
 
 func TestServicePolicyEndpointSliceUpdateDelay(t *testing.T) {
@@ -1248,39 +1257,9 @@ func TestServiceNamedTargetPortEndpointSliceDeletion(t *testing.T) {
 	assert.NotContains(t, cont.targetPortIndex, "TCP-name-http-port")
 }
 
-func TestServicePolicySliceMissingPodRetry(t *testing.T) {
+func TestServicePolicySlicePublishesBeforePodResolution(t *testing.T) {
 	cont := newServicePolicyTestController(t, "legacy")
 	const serviceKey, sliceKey = "testns/web", "testns/web-1"
-	stopCh := make(chan struct{})
-	defer close(stopCh)
-	runAttempt := make(chan struct{}, 1)
-	attemptResult := make(chan bool)
-	go cont.processReconcileQueue(cont.endpointSlicePolicyQueue, func(key string) bool {
-		// Pause dequeued attempts so the test can observe the indexes before
-		// the next retry reads the Pod cache.
-		select {
-		case <-runAttempt:
-		case <-stopCh:
-			return false
-		}
-		retry := cont.reconcileEndpointSlicePolicy(key)
-		select {
-		case attemptResult <- retry:
-		case <-stopCh:
-		}
-		return retry
-	}, stopCh)
-	expectAttempt := func(wantRetry bool, phase string) {
-		t.Helper()
-		runAttempt <- struct{}{}
-		select {
-		case retry := <-attemptResult:
-			assert.Equal(ingressLifecycleFatalT{t}, wantRetry, retry, phase)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("EndpointSlice reconciliation did not run: %s", phase)
-		}
-	}
-
 	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
 		servicePortNamed("public", v1.ProtocolTCP, 80, "http"),
 	})
@@ -1291,8 +1270,8 @@ func TestServicePolicySliceMissingPodRetry(t *testing.T) {
 	initial.Endpoints[0].TargetRef.UID = backend.UID
 	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(initial))
 	cont.endpointSliceAdded(initial)
-	expectAttempt(false, "initial slice")
-	before := cont.namedPortServiceIndex[serviceKey].representatives[sliceKey]
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-http"][serviceKey])
 
 	next := ingressLifecyclePod("testns", "next", "backend", 9090)
 	next.Status.PodIP = "10.1.0.11"
@@ -1301,35 +1280,170 @@ func TestServicePolicySliceMissingPodRetry(t *testing.T) {
 	pending.Endpoints[0].TargetRef.UID = next.UID
 	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Update(pending))
 	cont.endpointSliceUpdated(initial, pending)
-	expectAttempt(true, "missing Pod")
-	assert.Equal(t, before, cont.namedPortServiceIndex[serviceKey].representatives[sliceKey], "retry must preserve the published representative")
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.Equal(t, []string{"10.1.0.11"}, cont.namedPortServiceIndex[serviceKey].representatives[sliceKey])
 	assert.Equal(t, serviceKey, cont.endpointSliceServiceKeys[sliceKey])
-	assert.Contains(t, cont.targetPortIndex, "TCP-num-8080")
-	assert.NotContains(t, cont.targetPortIndex, "TCP-num-9090")
-	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-http"][serviceKey])
+	assert.NotContains(t, cont.targetPortIndex, "TCP-num-8080")
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-num-9090"][serviceKey])
+	assert.NotContains(t, cont.targetPortIndex, "TCP-name-http", "withdraw names from the old slice version")
 	hasIP, err := cont.endpointsIpIndex.Contains(net.ParseIP("10.1.0.11"))
 	assert.NoError(t, err)
-	assert.False(t, hasIP, "retry must not publish a representative by itself")
+	assert.True(t, hasIP, "publish the address even while the Pod is absent")
 
 	stale := next.DeepCopy()
 	stale.UID = "next-stale"
-	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Add(stale))
-	expectAttempt(true, "stale Pod UID")
-	assert.Equal(t, before, cont.namedPortServiceIndex[serviceKey].representatives[sliceKey])
+	addIngressLifecyclePod(t, cont, stale)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.NotContains(t, cont.targetPortIndex, "TCP-name-http", "a cached Pod at the address must match the reference UID")
 
-	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Update(next))
-	expectAttempt(false, "matching Pod UID")
-	assert.Equal(t, "testns/next", cont.namedPortServiceIndex[serviceKey].representatives[sliceKey].podKey)
-	assert.NotContains(t, cont.targetPortIndex, "TCP-num-8080")
-	assert.Contains(t, cont.targetPortIndex, "TCP-num-9090")
-	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-http"][serviceKey],
-		"the same Pod port name still nominates the Service after its backend number changes")
+	updateIngressLifecyclePod(t, cont, stale, next)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-http"][serviceKey])
 	entry := cont.namedPortServiceIndex[serviceKey].ports[portNameProtocol{"public", v1.ProtocolTCP}]
 	assert.NotNil(ingressLifecycleFatalT{t}, entry)
 	assert.Equal(t, map[int]map[string]bool{9090: {sliceKey: true}}, entry.sliceKeysByPodPortName["http"])
-	hasIP, err = cont.endpointsIpIndex.Contains(net.ParseIP("10.1.0.11"))
-	assert.NoError(t, err)
-	assert.True(t, hasIP)
+}
+
+func TestServicePolicyEndpointSlicePodAddressChanges(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	pod := ingressLifecyclePod("testns", "backend", "web", 8080)
+	pod.Status.Phase = v1.PodRunning
+	const ipv6 = "fd00::10"
+	ipv4Slice := servicePolicyTestSlice("web-v4", "web", "public", pod.Name, pod.Status.PodIP, v1.ProtocolTCP, 8080)
+	ipv6Slice := servicePolicyTestSlice("web-v6", "web", "public", pod.Name, ipv6, v1.ProtocolTCP, 8080)
+	ipv6Slice.AddressType = discovery.AddressTypeIPv6
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(ipv4Slice))
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(ipv6Slice))
+
+	dualStack := pod.DeepCopy()
+	dualStack.Status.PodIPs = []v1.PodIP{{IP: pod.Status.PodIP}, {IP: ipv6}}
+	replacement := dualStack.DeepCopy()
+	replacement.UID = "backend-replacement"
+	completed := dualStack.DeepCopy()
+	completed.Status.Phase = v1.PodSucceeded
+	for _, tc := range []struct {
+		name           string
+		oldPod, newPod *v1.Pod
+		wantSliceKeys  []string
+	}{
+		{"add secondary IP", pod, dualStack, []string{"testns/web-v6"}},
+		{"remove secondary IP", dualStack, pod, []string{"testns/web-v6"}},
+		{"replace Pod at the same addresses", dualStack, replacement, []string{"testns/web-v4", "testns/web-v6"}},
+		{"complete Pod with the same addresses", dualStack, completed, []string{"testns/web-v4", "testns/web-v6"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updateIngressLifecyclePod(t, cont, tc.oldPod, tc.newPod)
+			var queued []string
+			for cont.endpointSlicePolicyQueue.Len() > 0 {
+				key, shutdown := cont.endpointSlicePolicyQueue.Get()
+				assert.False(ingressLifecycleFatalT{t}, shutdown)
+				queued = append(queued, key.(string))
+				cont.endpointSlicePolicyQueue.Done(key)
+			}
+			assert.ElementsMatch(t, tc.wantSliceKeys, queued)
+		})
+	}
+}
+
+func TestServicePolicyReconcilesRefLessNonRepresentativePod(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	const serviceKey, sliceKey = "testns/web", "testns/web-1"
+	first := ingressLifecyclePod("testns", "first", "backend", 8080)
+	first.Status.PodIPs = []v1.PodIP{{IP: first.Status.PodIP}, {IP: "fd00::10"}}
+	addIngressLifecyclePod(t, cont, first)
+	second := ingressLifecyclePod("testns", "second", "backend", 8080)
+	second.Status.PodIP = "10.1.0.11"
+	addIngressLifecyclePod(t, cont, second)
+
+	slice := servicePolicyTestSlice("web-1", "web", "public", "first", "fd00:0:0::10", v1.ProtocolTCP, 8080)
+	slice.AddressType = discovery.AddressTypeIPv6
+	slice.Endpoints[0].TargetRef = nil
+	slice.Endpoints = append(slice.Endpoints, discovery.Endpoint{Addresses: []string{"fd00:0:0::11"}})
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(slice))
+	cont.endpointSliceAdded(slice)
+	assert.Equal(ingressLifecycleFatalT{t}, 1, cont.endpointSlicePolicyQueue.Len())
+	item, shutdown := cont.endpointSlicePolicyQueue.Get()
+	assert.False(ingressLifecycleFatalT{t}, shutdown)
+	assert.Equal(ingressLifecycleFatalT{t}, sliceKey, item)
+	assert.False(ingressLifecycleFatalT{t}, cont.reconcileEndpointSlicePolicy(sliceKey))
+	assert.NotContains(t, cont.targetPortIndex, "TCP-name-http")
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-num-8080"][serviceKey])
+	assert.Equal(t, []string{"fd00::10"}, cont.namedPortServiceIndex[serviceKey].representatives[sliceKey])
+
+	withIPv6 := second.DeepCopy()
+	withIPv6.Status.PodIPs = []v1.PodIP{{IP: second.Status.PodIP}, {IP: "fd00::11"}}
+	updateIngressLifecyclePod(t, cont, second, withIPv6)
+	assert.Zero(t, cont.endpointSlicePolicyQueue.Len(), "the address update dirties the in-flight key")
+	cont.endpointSlicePolicyQueue.Forget(item)
+	cont.endpointSlicePolicyQueue.Done(item)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-http"][serviceKey],
+		"a secondary IP may supply the last missing Pod's names")
+
+	reordered := withIPv6.DeepCopy()
+	reordered.Status.PodIPs[0], reordered.Status.PodIPs[1] = reordered.Status.PodIPs[1], reordered.Status.PodIPs[0]
+	reordered.Status.PodIP = reordered.Status.PodIPs[0].IP
+	updateIngressLifecyclePod(t, cont, withIPv6, reordered)
+	assert.Zero(t, cont.endpointSlicePolicyQueue.Len(), "the same address claims need no slice reconcile")
+
+	terminal := reordered.DeepCopy()
+	terminal.Status.Phase = v1.PodSucceeded
+	updateIngressLifecyclePod(t, cont, reordered, terminal)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.NotContains(t, cont.targetPortIndex, "TCP-name-http", "a terminal Pod must release its address claim")
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-num-8080"][serviceKey])
+}
+
+func TestServicePolicyResolvesHostNetworkNamedPorts(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	backend := ingressLifecyclePod("testns", "backend", "web", 8080)
+	backend.Spec.HostNetwork = true
+	backend.Spec.NodeName = "node1"
+	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Add(backend))
+
+	portKey := portNameProtocol{"public", v1.ProtocolTCP}
+	nodeIP := backend.Status.PodIP
+	checkNames := func(name string, addresses []string, ref *v1.ObjectReference, wantNames map[string]bool) {
+		t.Run(name, func(t *testing.T) {
+			slice := servicePolicyTestSlice("web-1", "web", "public", backend.Name, nodeIP, v1.ProtocolTCP, 8080)
+			slice.Endpoints[0].Addresses = addresses
+			slice.Endpoints[0].TargetRef = ref
+			ports, _ := cont.buildEndpointSlicePolicy(slice)
+			assert.Equal(t, 8080, ports[portKey].resolvedPortNumber)
+			assert.Equal(t, wantNames, ports[portKey].podPortNames)
+		})
+	}
+	backendRef := &v1.ObjectReference{Kind: "Pod", Namespace: backend.Namespace, Name: backend.Name, UID: backend.UID}
+	addresses := []string{nodeIP}
+	http := map[string]bool{"http": true}
+	noNames := map[string]bool{}
+	checkNames("unique without reference", addresses, nil, http)
+	checkNames("unique with reference", addresses, backendRef, http)
+	t.Run("valid IP resolves port names alongside an invalid address", func(t *testing.T) {
+		slice := servicePolicyTestSlice("web-1", "web", "public", backend.Name, nodeIP, v1.ProtocolTCP, 8080)
+		slice.Endpoints[0].Addresses = []string{nodeIP, "backend.example"}
+		ports, representativeIPs := cont.buildEndpointSlicePolicy(slice)
+		assert.Equal(t, addresses, representativeIPs)
+		assert.Equal(t, 8080, ports[portKey].resolvedPortNumber)
+		assert.Equal(t, http, ports[portKey].podPortNames)
+	})
+
+	other := ingressLifecyclePod("testns", "other", "metrics", 8080)
+	other.Spec.HostNetwork = true
+	other.Spec.NodeName = backend.Spec.NodeName
+	other.Spec.Containers[0].Ports[0].Name = "metrics"
+	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Add(other))
+	otherRef := &v1.ObjectReference{Kind: "Pod", Namespace: other.Namespace, Name: other.Name, UID: other.UID}
+	checkNames("shared IP without reference", addresses, nil, noNames)
+	checkNames("shared IP with reference", addresses, otherRef, map[string]bool{"metrics": true})
+	checkNames("shared IP with stale UID", addresses,
+		&v1.ObjectReference{Kind: "Pod", Namespace: other.Namespace, Name: other.Name, UID: "stale"}, noNames)
+	checkNames("shared IP with incomplete reference", addresses, &v1.ObjectReference{Kind: "Pod", Name: other.Name}, noNames)
+	checkNames("reference must claim every address", []string{nodeIP, "10.1.0.11"}, otherRef, noNames)
+
+	ordinary := ingressLifecyclePod("testns", "ordinary", "web", 8080)
+	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Add(ordinary))
+	checkNames("shared IP with a regular Pod claimant", addresses, backendRef, noNames)
 }
 
 // Service annotation test with EndPointSlice

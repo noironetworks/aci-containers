@@ -8127,6 +8127,245 @@ func TestServiceAugmentBySubnetChecksEachPort(t *testing.T) {
 	assert.Contains(t, augments, "tcp-80")
 }
 
+func TestServicePolicyFindsRefLessSelectorPeer(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	const policyKey, sliceKey = "testns/policy", "testns/web-1"
+	backend := ingressLifecyclePod("testns", "backend", "web", 8080)
+	addIngressLifecyclePod(t, cont, backend)
+	protocol, number := v1.ProtocolTCP, intstr.FromInt(8080)
+	policy := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+		Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &number}},
+		To: []v1net.NetworkPolicyPeer{{
+			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}},
+	}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+	addIngressLifecyclePolicy(t, cont, policy)
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, policy))
+
+	slice := servicePolicyTestSlice("web-1", "web", "public", backend.Name, backend.Status.PodIP, v1.ProtocolTCP, 8080)
+	slice.Endpoints[0].TargetRef = nil
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(slice))
+	cont.endpointSliceAdded(slice)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, policy))
+
+	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+		servicePort("public", v1.ProtocolTCP, 18080, 8080),
+	})
+	addServicePolicyTestService(t, cont, service)
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, policy))
+
+	assert.NoError(ingressLifecycleFatalT{t}, cont.podIndexer.Delete(backend))
+	cont.podDeleted(cache.DeletedFinalStateUnknown{Key: "testns/backend", Obj: backend})
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, policy))
+
+	replacement := ingressLifecyclePod("testns", "replacement", "web", 8080)
+	addIngressLifecyclePod(t, cont, replacement)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, policy))
+}
+
+func TestServiceAugmentExcludesTerminalPodWithReusedIP(t *testing.T) {
+	cont := newServicePolicyTestController(t, "legacy")
+	const policyKey, sliceKey = "testns/policy", "testns/web-1"
+	completed := ingressLifecyclePod("testns", "completed", "web", 8080)
+	completed.Status.Phase = v1.PodSucceeded
+	addIngressLifecyclePod(t, cont, completed)
+	backend := ingressLifecyclePod("testns", "backend", "other", 8080)
+	backend.Status.Phase = v1.PodRunning
+	addIngressLifecyclePod(t, cont, backend)
+	owners, err := cont.podIndexer.ByIndex(podIPIndex, backend.Status.PodIP)
+	assert.NoError(t, err)
+	assert.Equal(t, []interface{}{backend}, owners, "the completed Pod still exists but no longer claims its address")
+	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+		servicePort("public", v1.ProtocolTCP, 18080, 8080),
+	})
+	addServicePolicyTestService(t, cont, service)
+	slice := servicePolicyTestSlice("web-1", "web", "public", backend.Name, backend.Status.PodIP, v1.ProtocolTCP, 8080)
+	slice.Endpoints[0].TargetRef = nil
+	assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(slice))
+	cont.endpointSliceAdded(slice)
+	reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+	assert.Equal(t, targetPortFromSlice, cont.targetPortIndex["TCP-name-http"]["testns/web"], "the sole active Pod supplies the named port http")
+
+	protocol, name := v1.ProtocolTCP, intstr.FromString("http")
+	policy := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+		Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &name}},
+		To: []v1net.NetworkPolicyPeer{{
+			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}},
+	}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+	addIngressLifecyclePolicy(t, cont, policy)
+	assert.Empty(t, cont.netPolPods.GetObjForPod("testns/completed"))
+	assert.Empty(t, cont.netPolEgressPods.GetObjForPod("testns/completed"))
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, policy), "the selected completed Pod cannot authorize the nonselected active Pod")
+
+	selected := backend.DeepCopy()
+	selected.Labels["app"] = "web"
+	updateIngressLifecyclePod(t, cont, backend, selected)
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, policy))
+
+	rebuilt := policy.DeepCopy()
+	rebuilt.Spec.PodSelector.MatchLabels = map[string]string{"app": "web"}
+	rebuilt.Spec.Egress[0].To[0].PodSelector = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+		Key: "app", Operator: metav1.LabelSelectorOpIn, Values: []string{"web"},
+	}}}
+	assert.NoError(ingressLifecycleFatalT{t}, cont.networkPolicyIndexer.Update(rebuilt))
+	cont.networkPolicyChanged(policy, rebuilt)
+	assert.Equal(t, []string{"testns/backend"}, cont.netPolPods.GetPodForObj(policyKey))
+	assert.Equal(t, []string{"testns/backend"}, cont.netPolEgressPods.GetPodForObj(policyKey))
+	renderIngressLifecycleQueue(t, cont, policyKey)
+	assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, rebuilt))
+}
+
+func TestServicePolicyQueuesHostNetworkSelectorPeer(t *testing.T) {
+	for _, mode := range []string{"legacy", "optimized", "direct"} {
+		t.Run(mode, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, mode)
+			const policyKey, sliceKey = "testns/policy", "testns/web-1"
+			backend := ingressLifecyclePod("testns", "backend", "web", 8080)
+			backend.Spec.HostNetwork = true
+			addIngressLifecyclePod(t, cont, backend)
+			protocol, number := v1.ProtocolTCP, intstr.FromInt(8080)
+			policy := netpol("testns", "policy", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+				Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &number}},
+				To: []v1net.NetworkPolicyPeer{{
+					PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+				}},
+			}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+			addIngressLifecyclePolicy(t, cont, policy)
+			renderIngressLifecycleQueue(t, cont, policyKey)
+			service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
+				servicePort("public", v1.ProtocolTCP, 18080, 8080),
+			})
+			addServicePolicyTestService(t, cont, service)
+			renderIngressLifecycleQueue(t, cont)
+
+			slice := servicePolicyTestSlice("web-1", "web", "public", backend.Name, backend.Status.PodIP, v1.ProtocolTCP, 8080)
+			slice.Endpoints[0].TargetRef = nil
+			assert.NoError(ingressLifecycleFatalT{t}, cont.endpointSliceIndexer.Add(slice))
+			cont.endpointSliceAdded(slice)
+			reconcileQueuedServicePolicySlice(t, cont, sliceKey)
+			renderIngressLifecycleQueue(t, cont, policyKey)
+			assert.Equal(t, []string{"tcp/18080/10.96.0.1"}, servicePolicyTestFrontendPorts(t, cont, policy))
+		})
+	}
+}
+
+func TestNetworkPolicyEgressWithdrawnWhenPodBecomesTerminal(t *testing.T) {
+	cont := newServicePolicyTestController(t, "direct")
+	const podKey = "testns/backend"
+	backend := ingressLifecyclePod("testns", "backend", "web", 8080)
+	backend.Status.Phase = v1.PodRunning
+	addIngressLifecyclePod(t, cont, backend)
+	cont.updateCtrNmPortForPod(backend, podKey)
+	protocol, number, name := v1.ProtocolTCP, intstr.FromInt(8080), intstr.FromString("http")
+	policyTypes := []v1net.PolicyType{v1net.PolicyTypeEgress}
+	peerPolicy := netpol("testns", "peer", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+		Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &number}},
+		To: []v1net.NetworkPolicyPeer{{
+			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}},
+	}}, policyTypes)
+	namedPolicy := netpol("testns", "named", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+		Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &name}},
+	}}, policyTypes)
+	addIngressLifecyclePolicy(t, cont, peerPolicy)
+	addIngressLifecyclePolicy(t, cont, namedPolicy)
+	renderIngressLifecycleQueue(t, cont, "testns/peer", "testns/named")
+	egressPorts := func(policy *v1net.NetworkPolicy) []string {
+		hash, err := util.CreateCanonicalHashFromNetPol(policy)
+		assert.NoError(ingressLifecycleFatalT{t}, err)
+		hppName := strings.ReplaceAll(cont.aciNameForKey("np", hash), "_", "-")
+		ref, exists := cont.hppDirRef[hppName]
+		assert.True(ingressLifecycleFatalT{t}, exists, "expected rendered HPP Direct policy")
+		var ports []string
+		for _, subject := range ref.HppCr.Spec.HostprotSubj {
+			if subject.Name == "networkpolicy-egress" {
+				for _, rule := range subject.HostprotRule {
+					ports = append(ports, rule.FromPort)
+				}
+			}
+		}
+		return ports
+	}
+	assert.Equal(t, []string{"8080"}, egressPorts(peerPolicy))
+	assert.Equal(t, []string{"8080"}, egressPorts(namedPolicy))
+
+	failed := backend.DeepCopy()
+	failed.Status.Phase = v1.PodFailed
+	updateIngressLifecyclePod(t, cont, backend, failed)
+	assert.NotContains(t, cont.ctrPortNameCache, "http", "completion removes the cached port declaration")
+	renderIngressLifecycleQueue(t, cont, "testns/peer", "testns/named")
+	assert.Empty(t, cont.netPolEgressPods.GetObjForPod(podKey))
+	assert.Empty(t, egressPorts(peerPolicy))
+	assert.Empty(t, egressPorts(namedPolicy))
+
+	replacement := backend.DeepCopy()
+	replacement.UID = "backend-replacement"
+	replacement.Spec.Containers[0].Ports[0] = v1.ContainerPort{Name: "https", Protocol: v1.ProtocolTCP, ContainerPort: 8443}
+	updateIngressLifecyclePod(t, cont, failed, replacement)
+	cont.updateCtrNmPortForPod(replacement, podKey)
+	assert.Empty(t, cont.getNamedPortIPMap("http"), "the old port name must not resolve against the replacement Pod")
+	assert.Equal(t, map[int][]string{8443: {replacement.Status.PodIP}}, cont.getNamedPortIPMap("https"))
+
+	renderIngressLifecycleQueue(t, cont, "testns/peer", "testns/named")
+	assert.Equal(t, []string{"8080"}, egressPorts(peerPolicy))
+	assert.Empty(t, egressPorts(namedPolicy))
+}
+
+func TestNetworkPolicyNamedEgressAfterSameNamePodReplacement(t *testing.T) {
+	cont := newServicePolicyTestController(t, "direct")
+	const podKey, policyKey, peerPolicyKey = "testns/backend", "testns/named", "testns/peer"
+	backend := ingressLifecyclePod("testns", "backend", "web", 8080)
+	backend.Status.Phase = v1.PodRunning
+	addIngressLifecyclePod(t, cont, backend)
+	reconcilePod := func(pod *v1.Pod) {
+		t.Helper()
+		assert.Equal(ingressLifecycleFatalT{t}, 1, cont.podQueue.Len())
+		key, shutdown := cont.podQueue.Get()
+		assert.False(ingressLifecycleFatalT{t}, shutdown)
+		defer cont.podQueue.Done(key)
+		assert.Equal(ingressLifecycleFatalT{t}, podKey, key)
+		cont.updateCtrNmPortForPod(pod, podKey)
+	}
+	protocol, name := v1.ProtocolTCP, intstr.FromString("http")
+	policy := netpol("testns", "named", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+		Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &name}},
+	}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+	peerPolicy := policy.DeepCopy()
+	peerPolicy.Name = "peer"
+	peerPolicy.Spec.Egress[0].To = []v1net.NetworkPolicyPeer{{
+		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+	}}
+	addIngressLifecyclePolicy(t, cont, policy)
+	addIngressLifecyclePolicy(t, cont, peerPolicy)
+	// Policy registration queues the subject Pod. Drain setup work before
+	// checking whether the replacement event queues the Pod again.
+	reconcilePod(backend)
+	assert.Equal(t, map[int][]string{8080: {backend.Status.PodIP}}, cont.getNamedPortIPMap("http"))
+	renderIngressLifecycleQueue(t, cont, policyKey, peerPolicyKey)
+	assert.Zero(ingressLifecycleFatalT{t}, cont.podQueue.Len())
+
+	// A relist can deliver a same-name Pod replacement as an update with a new UID.
+	replacement := backend.DeepCopy()
+	replacement.UID = "backend-replacement"
+	replacement.Spec.Containers[0].Ports[0] = v1.ContainerPort{Name: "https", Protocol: v1.ProtocolTCP, ContainerPort: 8443}
+	updateIngressLifecyclePod(t, cont, backend, replacement)
+	assert.Empty(t, cont.getNamedPortIPMap("http"))
+	renderIngressLifecycleQueue(t, cont, policyKey, peerPolicyKey)
+	reconcilePod(replacement)
+	assert.Equal(t, map[int][]string{8443: {replacement.Status.PodIP}}, cont.getNamedPortIPMap("https"))
+}
+
 func TestServiceAugmentBySubnetRetriesUnpublishedSlice(t *testing.T) {
 	cont := newServicePolicyTestController(t, "direct")
 	service := npservice("testns", "web", "10.96.0.1", []v1.ServicePort{
