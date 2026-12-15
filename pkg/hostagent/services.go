@@ -396,7 +396,10 @@ func (agent *HostAgent) updateServiceDesc(external bool, as *v1.Service, key str
 	}
 	hasValidMapping := false
 	for ix := range as.Spec.Ports {
-		hasValidMapping = agent.serviceEndPoints.SetOpflexService(ofas, as, external, key, &as.Spec.Ports[ix])
+		// Every port must be processed, and any valid port keeps the service.
+		if agent.serviceEndPoints.SetOpflexService(ofas, as, external, key, &as.Spec.Ports[ix]) {
+			hasValidMapping = true
+		}
 	}
 
 	id := fmt.Sprintf("%s_%s", as.ObjectMeta.Namespace, as.ObjectMeta.Name)
@@ -824,6 +827,14 @@ func (seps *serviceEndpointSlice) SetOpflexService(ofas *opflexService, as *v1.S
 				if sm.ServiceIp != "" &&
 					(len(sm.NextHopIps) > 0 || (sm.ConntrackNat && len(sm.TerminatingNextHopIps) > 0)) {
 					hasValidMapping = true
+				}
+				// A matching port whose endpoints are all unready and non-terminating
+				// yields no usable next hop. Leave the service logically empty so the
+				// resilient empty mapping below is used instead of deleting the service.
+				if len(sm.NextHopIps) == 0 && len(sm.TerminatingNextHopIps) == 0 {
+					agent.log.Debugf("No usable next hop for %s:%d of service %s/%s",
+						sm.ServiceIp, sp.Port, as.ObjectMeta.Namespace, as.ObjectMeta.Name)
+					continue
 				}
 				ofas.ServiceMappings = append(ofas.ServiceMappings, *sm)
 				emtpyService = false
