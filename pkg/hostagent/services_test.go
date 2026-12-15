@@ -1056,3 +1056,133 @@ func TestServiceEndpointSliceNilReady(t *testing.T) {
 	// nil-Ready-in-hinted-branch case.
 	agent.doTestService(t, tempdir, &stHints, "nil-ready-topology-hints")
 }
+
+// TestAllUnreadyEndpointsRetainEmptyResilientMapping verifies that when every
+// endpoint of a ClientIP ClusterIP service becomes unready
+// (ready=false, terminating=false), the EndpointSlice still carries
+// the endpoint and a matching port but no usable next hop. The host agent
+// must keep the resilient empty conntrack-nat mapping so new connections are
+// reset, instead of deleting the .service file and blackholing traffic.
+func TestAllUnreadyEndpointsRetainEmptyResilientMapping(t *testing.T) {
+	tempdir, err := os.MkdirTemp("", "hostagent_test_")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tempdir)
+
+	agent := setupNilSliceTestAgent(tempdir, nil)
+	defer agent.stop()
+
+	st := serviceTests[1]
+	svc := service(st.uuid, st.namespace, st.name,
+		st.clusterIp, st.externalIp, st.ports)
+	svc.Spec.Type = v1.ServiceTypeClusterIP
+
+	nodeName := "test-node"
+	falseVal := false
+	endpointsWith := func(cond discovery.EndpointConditions) []discovery.Endpoint {
+		return []discovery.Endpoint{{
+			Addresses:  []string{"10.5.1.1"},
+			NodeName:   &nodeName,
+			Conditions: cond,
+		}}
+	}
+	asfile := filepath.Join(tempdir, st.uuid+".service")
+	waitForMapping := func(desc string, check func(sm opflexServiceMapping) bool) opflexService {
+		var as opflexService
+		tu.WaitFor(t, desc, 1000*time.Millisecond,
+			func(last bool) (bool, error) {
+				raw, rerr := os.ReadFile(asfile)
+				if !tu.WaitNil(t, last, rerr, "read service") {
+					return false, nil
+				}
+				as = opflexService{}
+				if !tu.WaitNil(t, last, json.Unmarshal(raw, &as), "unmarshal service") {
+					return false, nil
+				}
+				return len(as.ServiceMappings) == 1 && check(as.ServiceMappings[0]), nil
+			})
+		return as
+	}
+
+	slice := endpointsliceWithRawEndpoints(st.namespace, st.name,
+		endpointsWith(discovery.EndpointConditions{}), st.ports)
+	agent.fakeServiceSource.Add(svc)
+	agent.fakeEndpointSliceSource.Add(slice)
+	waitForMapping("ready", func(sm opflexServiceMapping) bool {
+		return len(sm.NextHopIps) == 1
+	})
+
+	unready := endpointsliceWithRawEndpoints(st.namespace, st.name,
+		endpointsWith(discovery.EndpointConditions{
+			Ready: &falseVal, Serving: &falseVal, Terminating: &falseVal,
+		}), st.ports)
+	agent.fakeEndpointSliceSource.Modify(unready)
+	as := waitForMapping("all-unready", func(sm opflexServiceMapping) bool {
+		return len(sm.NextHopIps) == 0
+	})
+	if assert.Equal(t, 1, len(as.ServiceMappings), "one empty mapping expected") {
+		sm := as.ServiceMappings[0]
+		assert.Equal(t, st.clusterIp, sm.ServiceIp)
+		assert.Equal(t, uint16(st.ports[0]), sm.ServicePort)
+		assert.True(t, sm.ConntrackNat, "empty mapping must keep conntrack-nat")
+		assert.Empty(t, sm.NextHopIps)
+		assert.Empty(t, sm.TerminatingNextHopIps)
+	}
+}
+
+// TestMultiPortServiceKeepsValidMappingWhenLastPortHasNoBackend verifies that
+// a port without a usable backend does not cause the whole service to be
+// deleted. Previously only the last port's result decided whether the
+// .service file was kept, so a trailing unresolvable port (e.g. a named
+// targetPort missing from the pods) blackholed every other port.
+func TestMultiPortServiceKeepsValidMappingWhenLastPortHasNoBackend(t *testing.T) {
+	tempdir, err := os.MkdirTemp("", "hostagent_test_")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tempdir)
+
+	agent := setupNilSliceTestAgent(tempdir, nil)
+	defer agent.stop()
+
+	st := serviceTests[1]
+	svc := service(st.uuid, st.namespace, st.name,
+		st.clusterIp, st.externalIp, []int32{st.ports[0], 9090})
+	svc.Spec.Type = v1.ServiceTypeClusterIP
+	svc.Spec.SessionAffinity = v1.ServiceAffinityNone
+	svc.Spec.SessionAffinityConfig = nil
+	// Multi-port services require port names; the EndpointSlice only carries
+	// the first one, as when the second targetPort cannot be resolved.
+	svc.Spec.Ports[0].Name = "web"
+	svc.Spec.Ports[1].Name = "metrics"
+	webName := "web"
+	webPort := st.ports[0]
+	tcp := v1.ProtocolTCP
+	slice := endpointsliceWithRawPorts(st.namespace, st.name, st.nextHopIps,
+		[]discovery.EndpointPort{{Name: &webName, Port: &webPort, Protocol: &tcp}},
+		"test-node")
+
+	agent.fakeServiceSource.Add(svc)
+	agent.fakeEndpointSliceSource.Add(slice)
+
+	asfile := filepath.Join(tempdir, st.uuid+".service")
+	var as opflexService
+	tu.WaitFor(t, "multi-port-last-invalid", 1000*time.Millisecond,
+		func(last bool) (bool, error) {
+			raw, rerr := os.ReadFile(asfile)
+			if !tu.WaitNil(t, last, rerr, "read service") {
+				return false, nil
+			}
+			as = opflexService{}
+			if !tu.WaitNil(t, last, json.Unmarshal(raw, &as), "unmarshal service") {
+				return false, nil
+			}
+			return len(as.ServiceMappings) > 0, nil
+		})
+	if assert.Equal(t, 1, len(as.ServiceMappings), "only the backed port is mapped") {
+		sm := as.ServiceMappings[0]
+		assert.Equal(t, uint16(st.ports[0]), sm.ServicePort)
+		assert.ElementsMatch(t, st.nextHopIps, sm.NextHopIps)
+	}
+}
