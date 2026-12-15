@@ -454,7 +454,7 @@ func (cont *AciController) nodeDeleted(obj interface{}) {
 			if cont.podNetworkIps.V4 != nil && podnet.podNetIps.V4 != nil {
 				cont.podNetworkIps.V4.AddRanges(podnet.podNetIps.V4)
 			}
-			if cont.podNetworkIps.V4 != nil && podnet.podNetIps.V6 != nil {
+			if cont.podNetworkIps.V6 != nil && podnet.podNetIps.V6 != nil {
 				cont.podNetworkIps.V6.AddRanges(podnet.podNetIps.V6)
 			}
 		}
