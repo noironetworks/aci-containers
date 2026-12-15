@@ -228,6 +228,73 @@ func TestPodNetV6Annotation(t *testing.T) {
 	cont.stop()
 }
 
+func TestNodeDeletedReturnsPodNetworkRanges(t *testing.T) {
+	v4Ranges := []ipam.IpRange{{
+		Start: net.ParseIP("10.1.0.1"), End: net.ParseIP("10.1.0.16"),
+	}}
+	v6Ranges := []ipam.IpRange{{
+		Start: net.ParseIP("2001:db8::1"), End: net.ParseIP("2001:db8::10"),
+	}}
+	for _, tt := range []struct {
+		name        string
+		v4Allocator bool
+		v6Allocator bool
+		v4Ranges    []ipam.IpRange
+		v6Ranges    []ipam.IpRange
+	}{
+		{name: "IPv6 only", v6Allocator: true, v6Ranges: v6Ranges},
+		{name: "missing IPv6 allocator", v4Allocator: true, v4Ranges: v4Ranges, v6Ranges: v6Ranges},
+		{name: "IPv4 only", v4Allocator: true, v4Ranges: v4Ranges},
+		{name: "dual stack", v4Allocator: true, v6Allocator: true, v4Ranges: v4Ranges, v6Ranges: v6Ranges},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cont := testController()
+			var err error
+			cont.apicConn, err = apicapi.New(cont.log, nil, "", "", nil, nil,
+				"kube", 1800, 210, 60, 5, "common", nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cont.podNetworkIps = &netIps{}
+			if tt.v4Allocator {
+				cont.podNetworkIps.V4 = ipam.New()
+			}
+			if tt.v6Allocator {
+				cont.podNetworkIps.V6 = ipam.New()
+			}
+			cont.nodePodNetCache["node1"] = &nodePodNetMeta{
+				podNetIps: metadata.NetIps{V4: tt.v4Ranges, V6: tt.v6Ranges},
+			}
+
+			cont.nodeDeleted(node("node1"))
+
+			if _, ok := cont.nodePodNetCache["node1"]; ok {
+				t.Error("deleted node still in pod network cache")
+			}
+			for _, check := range []struct {
+				family    string
+				allocator *ipam.IpAlloc
+				ranges    []ipam.IpRange
+			}{
+				{family: "IPv4", allocator: cont.podNetworkIps.V4, ranges: tt.v4Ranges},
+				{family: "IPv6", allocator: cont.podNetworkIps.V6, ranges: tt.v6Ranges},
+			} {
+				if check.allocator == nil || len(check.ranges) == 0 {
+					continue
+				}
+				got := check.allocator.FreeList
+				if len(got) != 1 || !got[0].Start.Equal(check.ranges[0].Start) ||
+					!got[0].End.Equal(check.ranges[0].End) {
+					t.Errorf("%s allocator ranges = %v, want %v", check.family, got, check.ranges)
+				}
+				if size := check.allocator.GetSize(); size != 16 {
+					t.Errorf("%s allocator size = %d, want 16", check.family, size)
+				}
+			}
+		})
+	}
+}
+
 func TestPodNetAnnotation(t *testing.T) {
 	cont := testController()
 	cont.config.AciVmmDomain = "kube"
