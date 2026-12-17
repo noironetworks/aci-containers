@@ -512,7 +512,9 @@ func (agent *HostAgent) runTickers(stopCh <-chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
-			agent.updateOpflexConfig()
+			if err := agent.updateOpflexConfig(stopCh); err != nil {
+				agent.log.Errorf("OpFlex configuration discovery failed; will retry: %v", err)
+			}
 		case <-stopCh:
 			return
 		}
@@ -708,6 +710,11 @@ func (agent *HostAgent) Run(stopCh <-chan struct{}) {
 	syncEnabled, err := agent.env.PrepareRun(stopCh)
 	if err != nil {
 		panic(err.Error())
+	}
+	select {
+	case <-stopCh:
+		return
+	default:
 	}
 	if agent.config.OpFlexEndpointDir == "" ||
 		agent.config.OpFlexServiceDir == "" ||

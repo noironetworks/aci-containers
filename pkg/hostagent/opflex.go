@@ -625,7 +625,15 @@ func (agent *HostAgent) doDhcpRenew(aciPodSubnet string) {
 
 }
 
-func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
+func (agent *HostAgent) discoverHostConfig() (*HostAgentNodeConfig, int, error) {
+	return agent.discoverHostConfigWithNetlink(netlink.LinkList, netlink.AddrList)
+}
+
+func (agent *HostAgent) discoverHostConfigWithNetlink(
+	linkList func() ([]netlink.Link, error),
+	addrList func(netlink.Link, int) ([]netlink.Addr, error),
+) (conf *HostAgentNodeConfig, interfaceMtu int, discoveryErr error) {
+	interfaceMtu = agent.config.InterfaceMtu
 	if agent.config.OpflexMode == "overlay" {
 		conf = &HostAgentNodeConfig{}
 		conf.OpflexPeerIp = "127.0.0.1"
@@ -637,18 +645,19 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 		conf.UplinkIface = "bond0"
 		conf.VxlanAnycastIp = "10.0.0.32"
 		conf.OpflexPeerIp = "10.0.0.30"
-		if agent.config.InterfaceMtu == 0 {
-			agent.config.InterfaceMtu = 1500 - agent.config.InterfaceMtuHeadroom
+		if interfaceMtu == 0 {
+			interfaceMtu = 1500 - agent.config.InterfaceMtuHeadroom
 		}
 		agent.log.Debug("\n == Opflex: Running on dpu ==\n")
 		return
 	}
 
-	links, err := netlink.LinkList()
+	links, err := linkList()
 	if err != nil {
 		agent.log.Error("Could not enumerate interfaces: ", err)
 		description := "Could_not_enumerate_interfaces"
 		agent.createFaultOnAgent(description, 3)
+		discoveryErr = fmt.Errorf("enumerate interfaces: %w", err)
 		return
 	}
 
@@ -661,11 +670,11 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 			}
 			// if the interface MTU was not explicitly set by
 			// the user, use the link MTU
-			if agent.config.InterfaceMtu == 0 {
-				agent.config.InterfaceMtu = link.MTU - agent.config.InterfaceMtuHeadroom
+			if interfaceMtu == 0 {
+				interfaceMtu = link.MTU - agent.config.InterfaceMtuHeadroom
 			}
 			// giving extra headroom of 100 bytes unless specified otherwise
-			configMtu := agent.config.InterfaceMtuHeadroom + agent.config.InterfaceMtu
+			configMtu := agent.config.InterfaceMtuHeadroom + interfaceMtu
 			if link.MTU < configMtu {
 				agent.log.WithFields(logrus.Fields{
 					"name": link.Name,
@@ -674,6 +683,7 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 				}).Error("OpFlex link MTU must be >= ", configMtu)
 				description := "User_configured_MTU_exceeds_opflex_MTU"
 				agent.createFaultOnAgent(description, 4)
+				discoveryErr = fmt.Errorf("configured MTU exceeds OpFlex interface MTU")
 				return
 			}
 
@@ -693,6 +703,7 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 					}).Error("Uplink MTU must be >= ", configMtu)
 					description := "User_configured_MTU_exceed_uplink_MTU"
 					agent.createFaultOnAgent(description, 5)
+					discoveryErr = fmt.Errorf("configured MTU exceeds uplink MTU")
 					return
 				}
 			}
@@ -703,17 +714,19 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 				}).Error("Could not find parent link for OpFlex interface")
 				description := "Could_not_find_parent_link_for_OpFlex_interface"
 				agent.createFaultOnAgent(description, 6)
+				discoveryErr = fmt.Errorf("could not find parent link for OpFlex interface %s", link.Name)
 				return
 			}
 
 			// Find address of link to compute anycast and peer IPs
-			addrs, err := netlink.AddrList(link, 2)
+			addrs, err := addrList(link, 2)
 			if err != nil {
 				agent.log.WithFields(logrus.Fields{
 					"name": link.Name,
 				}).Error("Could not enumerate link addresses: ", err)
 				description := "Could_not_enumerate_link_addresses"
 				agent.createFaultOnAgent(description, 7)
+				discoveryErr = fmt.Errorf("enumerate addresses for %s: %w", link.Name, err)
 				return
 			}
 			var anycast net.IP
@@ -735,6 +748,7 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 				}).Error("IP address not set for OpFlex link")
 				description := "IP_address_not_set_for_OpFlex_link"
 				agent.createFaultOnAgent(description, 8)
+				discoveryErr = fmt.Errorf("IP address not set for OpFlex interface %s", link.Name)
 				return
 			}
 
@@ -750,10 +764,6 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 		intf, err := net.InterfaceByName(conf.UplinkIface)
 		if err == nil {
 			conf.UplinkMacAdress = intf.HardwareAddr.String()
-			if conf.UplinkMacAdress != agent.config.UplinkMacAdress {
-				agent.log.Info("UplinkMacAdress updated from ", agent.config.UplinkMacAdress, " to ", conf.UplinkMacAdress)
-				agent.scheduleSyncNodeInfo()
-			}
 			return
 		}
 	}
@@ -762,6 +772,8 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 		Error("Could not find suitable host uplink interface for vlan")
 	description := "Could_not_find_suitable_host_uplink_interface_for_vlan"
 	agent.createFaultOnAgent(description, 9)
+	conf = nil
+	discoveryErr = fmt.Errorf("could not find suitable host uplink interface for VLAN %d", agent.config.AciInfraVlan)
 	return
 }
 
@@ -901,31 +913,82 @@ func (agent *HostAgent) writeConfigFile(name string,
 	return nil
 }
 
-func (agent *HostAgent) updateOpflexConfig() {
+func (agent *HostAgent) updateOpflexConfig(stopCh <-chan struct{}) error {
+	return agent.updateOpflexConfigWithDiscovery(stopCh, agent.discoverHostConfig)
+}
+
+func (agent *HostAgent) updateOpflexConfigWithDiscovery(
+	stopCh <-chan struct{}, discover func() (*HostAgentNodeConfig, int, error),
+) error {
 	if agent.config.ChainedMode {
-		return
+		return nil
 	}
 	if agent.config.OpFlexConfigPath == "" {
 		agent.log.Debug("OpFlex agent configuration path not set")
-		return
+		return nil
 	}
+
+	var newNodeConfig *HostAgentNodeConfig
+	var interfaceMtu int
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		select {
+		case <-stopCh:
+			return nil
+		default:
+		}
+		agent.indexMutex.Lock()
+		newNodeConfig, interfaceMtu, err = discover()
+		agent.indexMutex.Unlock()
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, netlink.ErrDumpInterrupted) {
+			panic(fmt.Errorf("node configuration autodiscovery failed: %w", err))
+		}
+		if attempt == 2 {
+			return fmt.Errorf("node configuration autodiscovery failed after 3 attempts: %w", err)
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 100 * time.Millisecond)
+		select {
+		case <-stopCh:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+	select {
+	case <-stopCh:
+		return nil
+	default:
+	}
+	if newNodeConfig == nil {
+		panic(errors.New("node configuration autodiscovery returned no configuration"))
+	}
+
 	if agent.config.OpFlexFaultDir == "" {
 		agent.log.Warn("OpFlex Fault directory not set")
 	} else {
-		err := agent.removeAllFiles(agent.config.OpFlexFaultDir)
-		if err != nil {
-			agent.log.Error("Not able to clear Fault files on agent: ", err.Error())
+		for _, name := range []string{
+			"Could_not_enumerate_interfaces", "Could_not_enumerate_link_addresses",
+			"User_configured_MTU_exceeds_opflex_MTU", "User_configured_MTU_exceed_uplink_MTU",
+			"Could_not_find_parent_link_for_OpFlex_interface", "IP_address_not_set_for_OpFlex_link",
+			"Could_not_find_suitable_host_uplink_interface_for_vlan",
+		} {
+			err := os.Remove(filepath.Join(agent.config.OpFlexFaultDir, name+".fs"))
+			if err != nil && !os.IsNotExist(err) {
+				agent.log.Errorf("Could not clear discovery fault %s: %v", name, err)
+			}
 		}
 	}
 
 	agent.indexMutex.Lock()
-	newNodeConfig := agent.discoverHostConfig()
-	agent.indexMutex.Unlock()
-	if newNodeConfig == nil {
-		panic(errors.New("Node configuration autodiscovery failed"))
+	agent.config.InterfaceMtu = interfaceMtu
+	if agent.config.OpflexMode != "overlay" && agent.config.OpflexMode != "dpu" &&
+		newNodeConfig.UplinkMacAdress != agent.config.UplinkMacAdress {
+		agent.log.Info("UplinkMacAdress updated from ", agent.config.UplinkMacAdress, " to ", newNodeConfig.UplinkMacAdress)
+		agent.scheduleSyncNodeInfo()
 	}
-
-	agent.indexMutex.Lock()
 	if !reflect.DeepEqual(*newNodeConfig, agent.config.HostAgentNodeConfig) ||
 		!agent.opflexConfigWritten {
 		// reset opflexConfigWritten flag when node-config differs
@@ -946,6 +1009,7 @@ func (agent *HostAgent) updateOpflexConfig() {
 		}
 	}
 	agent.indexMutex.Unlock()
+	return nil
 }
 
 func (agent *HostAgent) writeOpflexConfig() error {
@@ -966,26 +1030,6 @@ func (agent *HostAgent) writeOpflexConfig() error {
 	err = agent.writeConfigFile("10-renderer.conf", rtempl)
 	if err != nil {
 		return err
-	}
-	return nil
-}
-
-func (agent *HostAgent) removeAllFiles(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	names, err := d.Readdirnames(-1)
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		err = os.RemoveAll(filepath.Join(dir, name))
-		if err != nil {
-			agent.log.Error("Not able to clear the Fault Files  ", err)
-			return err
-		}
 	}
 	return nil
 }
