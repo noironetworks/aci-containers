@@ -744,14 +744,41 @@ func (cont *AciController) processReconcileQueue(queue workqueue.RateLimitingInt
 	queue.ShutDown()
 }
 
-func (cont *AciController) enableHppSyncAfterCheckpoint(stopCh <-chan struct{}) {
+func queueCheckpoint(queue workqueue.RateLimitingInterface) <-chan struct{} {
 	done := make(chan struct{})
-	cont.netPolQueue.Add(done)
-	select {
-	case <-done:
-		cont.hppSyncEnabled.Store(true)
-		cont.log.Info("NetworkPolicy initial sync checkpoint complete; enabling stale HPP/RIC prune")
-	case <-stopCh:
+	queue.Add(done)
+	return done
+}
+
+func (cont *AciController) checkpointNetworkPolicyRendering() {
+	<-queueCheckpoint(cont.podQueue)
+	<-queueCheckpoint(cont.endpointSlicePolicyQueue)
+	// Pod named-port registration and slice reconciliation can both enqueue
+	// policies. A render can still be processing when a slice queues its key.
+	// The workqueue puts that rerender behind the first marker when Done is
+	// called, so a second marker is needed before existing policy state is ready.
+	for pass := 0; pass < 2; pass++ {
+		<-queueCheckpoint(cont.netPolQueue)
+	}
+	if cont.config.EnableHppDirect {
+		cont.enableHppSync()
+	}
+}
+
+func (cont *AciController) enableHppSync() {
+	if !cont.hppSyncEnabled.CompareAndSwap(false, true) {
+		return
+	}
+
+	cont.log.Info("NetworkPolicy initial sync checkpoint complete. Enabling updates and deletes for HPP and RIC")
+	// Workers may have handled the last event for an existing CR before
+	// the gate opened. Revisit cached CRs, including ones with no owning policy.
+	namespace := os.Getenv("SYSTEM_NAMESPACE")
+	if err := cache.ListAllByNamespace(cont.hppRemoteIpInformer.GetIndexer(), namespace, labels.Everything(), cont.hppRemoteIpChanged); err != nil {
+		cont.log.WithError(err).Error("Could not queue existing remote IP containers at the NetworkPolicy checkpoint")
+	}
+	if err := cache.ListAllByNamespace(cont.hppInformer.GetIndexer(), namespace, labels.Everything(), cont.hppChanged); err != nil {
+		cont.log.WithError(err).Error("Could not queue existing HPPs at the NetworkPolicy checkpoint")
 	}
 }
 
@@ -1025,45 +1052,37 @@ func (cont *AciController) Run(stopCh <-chan struct{}) {
 		panic(err.Error())
 	}
 
+	renderHpp := !cont.isCNOEnabled() && !cont.config.DisableHppRendering
 	cont.apicConn.FullSyncHook = func() {
 		// put a channel into each work queue and wait on it to
 		// checkpoint object syncing in response to new subscription
 		// updates
 		cont.log.Debug("Starting checkpoint")
-		var chans []chan struct{}
-		var slicesDone chan struct{}
+		var chans []<-chan struct{}
 		qs := make([]workqueue.RateLimitingInterface, 0)
 		_, ok := cont.env.(*K8sEnvironment)
 		if ok {
-			qs = []workqueue.RateLimitingInterface{cont.podQueue}
+			if !renderHpp {
+				qs = []workqueue.RateLimitingInterface{cont.podQueue}
+			}
 			if !cont.isCNOEnabled() {
-				if !cont.config.DisableHppRendering {
-					slicesDone = make(chan struct{})
-					cont.endpointSlicePolicyQueue.Add(slicesDone)
-				}
-				if cont.config.EnableHppDirect {
-					qs = append(qs, cont.remIpContQueue, cont.hppQueue)
-				}
 				qs = append(qs, cont.qosQueue, cont.serviceQueue,
 					cont.snatQueue, cont.netflowQueue, cont.snatNodeInfoQueue,
 					cont.rdConfigQueue, cont.erspanQueue,
 					cont.epgDnCacheUpdateQueue)
 			}
 		}
-		for _, q := range qs {
-			c := make(chan struct{})
-			chans = append(chans, c)
-			q.Add(c)
+		for _, queue := range qs {
+			chans = append(chans, queueCheckpoint(queue))
 		}
-		if slicesDone != nil {
-			// Slice reconciliation can enqueue NetworkPolicies before it reaches its marker.
-			<-slicesDone
-			policiesDone := make(chan struct{})
-			chans = append(chans, policiesDone)
-			cont.netPolQueue.Add(policiesDone)
+		if ok && renderHpp {
+			cont.checkpointNetworkPolicyRendering()
+			if cont.config.EnableHppDirect {
+				chans = append(chans, queueCheckpoint(cont.remIpContQueue), queueCheckpoint(cont.hppQueue))
+			}
 		}
-		for _, c := range chans {
-			<-c
+		for _, done := range chans {
+			<-done
 		}
 		cont.log.Debug("Checkpoint complete")
 	}
