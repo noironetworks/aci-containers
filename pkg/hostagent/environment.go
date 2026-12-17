@@ -16,6 +16,7 @@ package hostagent
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	netClientSet "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
@@ -201,8 +202,21 @@ func (env *K8sEnvironment) Init(agent *HostAgent) error {
 }
 
 func (env *K8sEnvironment) PrepareRun(stopCh <-chan struct{}) (bool, error) {
+	return env.prepareRun(stopCh, env.agent.updateOpflexConfig)
+}
+
+func (env *K8sEnvironment) prepareRun(
+	stopCh <-chan struct{}, update func(<-chan struct{}) error,
+) (bool, error) {
 	env.agent.log.Debug("Discovering node configuration")
-	env.agent.updateOpflexConfig()
+	if err := update(stopCh); err != nil {
+		return false, fmt.Errorf("initial OpFlex configuration discovery failed: %w", err)
+	}
+	select {
+	case <-stopCh:
+		return false, nil
+	default:
+	}
 	go env.agent.runTickers(stopCh)
 
 	if env.agent.integ_test == nil && !env.agent.config.ChainedMode {
