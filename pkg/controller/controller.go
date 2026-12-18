@@ -1072,6 +1072,22 @@ func (cont *AciController) Run(stopCh <-chan struct{}) {
 			<-c
 		}
 		cont.log.Debug("Checkpoint complete")
+		pools, err := cont.readPodTepPools()
+		if err != nil {
+			cont.log.WithError(err).Warn("Could not read APIC Pod TEP pools")
+			return
+		}
+		cont.log.Debugf("XXX controller 1 XXX Read %d APIC Pod TEP pools", len(pools))
+		data, err := tepPoolConfigMapData(pools)
+		if err != nil {
+			cont.log.WithError(err).Warn("Could not encode TEP pool ConfigMap data")
+			return
+		}
+		cont.log.Debugf("XXX controller 2 XXXPrepared TEP pool ConfigMap data for %d pools (%d bytes)", len(pools), len(data["pools.json"]))
+
+		if err := cont.publishTepPoolConfigMap(data); err != nil {
+			cont.log.WithError(err).Warn("Could not publish TEP pool ConfigMap")
+		}
 	}
 
 	if len(cont.config.ApicHosts) != 0 && !cont.isCNOEnabled() {
