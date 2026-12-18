@@ -1975,6 +1975,7 @@ func (cont *AciController) handleRemIpContUpdate(ricName string) bool {
 	ns := os.Getenv("SYSTEM_NAMESPACE")
 	// Read desired state
 	cont.hppMutex.Lock()
+	syncEnabled := cont.hppSyncEnabled.Load()
 	desiredIps, desiredExists := cont.remoteIpCache[ricName]
 	cont.hppMutex.Unlock()
 
@@ -1994,8 +1995,8 @@ func (cont *AciController) handleRemIpContUpdate(ricName string) bool {
 		return false
 
 	case !desiredExists && actualExists:
-		if !cont.hppSyncEnabled.Load() {
-			return true // requeue until NP sync completes
+		if !syncEnabled {
+			return false
 		}
 		// Desired state removed — delete the CR
 		cont.log.Debug("Deleting HostprotRemoteIpContainer (no desired state): ", ricName)
@@ -2016,9 +2017,8 @@ func (cont *AciController) handleRemIpContUpdate(ricName string) bool {
 		return !cont.createHostprotRemoteIpContainer(obj, ns)
 
 	default:
-		// Both exist — compare and update if changed
-		if slices.Equal(actual.Spec.HostprotRemoteIps, desiredIps) {
-			return false // no-op
+		if !syncEnabled || slices.Equal(actual.Spec.HostprotRemoteIps, desiredIps) {
+			return false
 		}
 		actual = actual.DeepCopy()
 		actual.Spec.HostprotRemoteIps = desiredIps
@@ -2031,6 +2031,7 @@ func (cont *AciController) handleHppUpdate(hppName string) bool {
 	ns := os.Getenv("SYSTEM_NAMESPACE")
 	// Read desired state from the NP-derived cache.
 	cont.hppMutex.Lock()
+	syncEnabled := cont.hppSyncEnabled.Load()
 	ref, desiredExists := cont.hppDirRef[hppName]
 	var desired *hppv1.HostprotPol
 	if desiredExists {
@@ -2052,8 +2053,8 @@ func (cont *AciController) handleHppUpdate(hppName string) bool {
 		return false
 
 	case !desiredExists && actualExists:
-		if !cont.hppSyncEnabled.Load() {
-			return true // requeue until NP sync completes
+		if !syncEnabled {
+			return false
 		}
 		// Desired state removed — delete the CR.
 		cont.log.Debug("Deleting HostprotPol (no desired state): ", hppName)
@@ -2065,24 +2066,8 @@ func (cont *AciController) handleHppUpdate(hppName string) bool {
 		return !cont.createHostprotPol(desired, ns)
 
 	default:
-		if !cont.hppSyncEnabled.Load() {
-
-			if actual.Spec.Name == desired.Spec.Name {
-				if apiequality.Semantic.DeepEqual(actual.Spec.HostprotSubj, desired.Spec.HostprotSubj) {
-					if !apiequality.Semantic.DeepEqual(actual.Spec.NetworkPolicies, desired.Spec.NetworkPolicies) {
-						// Until the NP sync and HPP cache build is complete, we don't have the full
-						// desired list of network policies to compare against, so we can't determine
-						// if an update is needed.
-						return true // requeue until NP sync completes
-					}
-					return false // no-op
-				}
-			}
-		} else {
-			// Both exist — compare and update if changed.
-			if apiequality.Semantic.DeepEqual(actual.Spec, desired.Spec) {
-				return false // no-op
-			}
+		if !syncEnabled || apiequality.Semantic.DeepEqual(actual.Spec, desired.Spec) {
+			return false
 		}
 		updated := actual.DeepCopy()
 		updated.Spec = desired.Spec

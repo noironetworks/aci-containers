@@ -22,14 +22,18 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	v1net "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	"github.com/noironetworks/aci-containers/pkg/apicapi"
 	hppv1 "github.com/noironetworks/aci-containers/pkg/hpp/apis/aci.hpp/v1"
@@ -5330,24 +5334,26 @@ func TestHandleHppUpdateEquatesNilAndEmptyRules(t *testing.T) {
 	t.Setenv("SYSTEM_NAMESPACE", ns)
 
 	tests := []struct {
-		name            string
-		syncEnabled     bool
-		actualOwners    []string
-		desiredOwners   []string
-		expectedRequeue bool
+		name          string
+		syncEnabled   bool
+		actualOwners  []string
+		desiredOwners []string
 	}{
 		{
-			name:            "before checkpoint defers ownership-only update",
-			actualOwners:    []string{"test-ns/np-a", "test-ns/np-b"},
-			desiredOwners:   []string{"test-ns/np-a"},
-			expectedRequeue: true,
+			name:          "before checkpoint defers ownership-only update",
+			actualOwners:  []string{"test-ns/np-a", "test-ns/np-b"},
+			desiredOwners: []string{"test-ns/np-a"},
 		},
 		{
-			name:            "after checkpoint treats full spec as unchanged",
-			syncEnabled:     true,
-			actualOwners:    []string{"test-ns/np-a", "test-ns/np-b"},
-			desiredOwners:   []string{"test-ns/np-a", "test-ns/np-b"},
-			expectedRequeue: false,
+			name:          "before checkpoint treats full spec as unchanged",
+			actualOwners:  []string{"test-ns/np-a", "test-ns/np-b"},
+			desiredOwners: []string{"test-ns/np-a", "test-ns/np-b"},
+		},
+		{
+			name:          "after checkpoint treats full spec as unchanged",
+			syncEnabled:   true,
+			actualOwners:  []string{"test-ns/np-a", "test-ns/np-b"},
+			desiredOwners: []string{"test-ns/np-a", "test-ns/np-b"},
 		},
 	}
 
@@ -5399,11 +5405,390 @@ func TestHandleHppUpdateEquatesNilAndEmptyRules(t *testing.T) {
 			cont.hppSyncEnabled.Store(tt.syncEnabled)
 
 			hppClient.ClearActions()
-			requeue := cont.handleHppUpdate(hppName)
-
-			assert.Equal(t, tt.expectedRequeue, requeue)
+			assert.False(t, cont.handleHppUpdate(hppName))
 			assert.Empty(t, hppClient.Actions(),
 				"semantic nil/empty equality must not issue an HPP API update")
+			assert.Zero(t, cont.hppQueue.Len())
+		})
+	}
+}
+
+func TestHppDirectReconciliationBeforeCheckpoint(t *testing.T) {
+	cont := getContWithEnabledLocalHpp()
+	client := cont.env.(*K8sEnvironment).hppClient.(*fake.Clientset)
+	hpp, ric := getHppObj(), getRemoteIPContainer()
+	t.Setenv("SYSTEM_NAMESPACE", hpp.Namespace)
+
+	cont.hppDirRef[hpp.Name] = hppDirReference{HppCr: *hpp}
+	cont.remoteIpCache[ric.Name] = ric.Spec.HostprotRemoteIps
+
+	// A missing CR can be created while the initial policy cache is building.
+	assert.False(t, cont.handleHppUpdate(hpp.Name))
+	assert.False(t, cont.handleRemIpContUpdate(ric.Name))
+	if actions := client.Actions(); assert.Len(t, actions, 2) {
+		assert.True(t, actions[0].Matches("create", "hostprotpols"))
+		assert.True(t, actions[1].Matches("create", "hostprotremoteipcontainers"))
+	}
+	assert.NoError(t, cont.hppInformer.GetIndexer().Add(hpp))
+	assert.NoError(t, cont.hppRemoteIpInformer.GetIndexer().Add(ric))
+
+	// These CRs have no desired counterpart or later informer event.
+	staleHpp, staleRic := hpp.DeepCopy(), ric.DeepCopy()
+	staleHpp.Name += "-stale"
+	staleRic.Name += "-stale"
+	assert.NoError(t, client.Tracker().Add(staleHpp))
+	assert.NoError(t, client.Tracker().Add(staleRic))
+	assert.NoError(t, cont.hppInformer.GetIndexer().Add(staleHpp))
+	assert.NoError(t, cont.hppRemoteIpInformer.GetIndexer().Add(staleRic))
+
+	otherHpp, otherRic := hpp.DeepCopy(), ric.DeepCopy()
+	otherHpp.Namespace, otherRic.Namespace = "another-namespace", "another-namespace"
+	otherHpp.Name += "-other"
+	otherRic.Name += "-other"
+	assert.NoError(t, cont.hppInformer.GetIndexer().Add(otherHpp))
+	assert.NoError(t, cont.hppRemoteIpInformer.GetIndexer().Add(otherRic))
+	client.ClearActions()
+
+	assert.False(t, cont.handleHppUpdate(hpp.Name))
+	assert.False(t, cont.handleRemIpContUpdate(ric.Name))
+	hppUpdate := hpp.DeepCopy()
+	hppUpdate.Spec.HostprotSubj[0].Name = "updated-subject"
+	cont.hppDirRef[hpp.Name] = hppDirReference{HppCr: *hppUpdate}
+	cont.remoteIpCache[ric.Name] = []string{"192.168.52.7"}
+	cont.queueHppUpdateByKey(hpp.Name)
+	inFlightHpp, shuttingDown := cont.hppQueue.Get()
+	assert.False(t, shuttingDown)
+	assert.Equal(t, hpp.Name, inFlightHpp)
+	assert.False(t, cont.handleHppUpdate(hpp.Name))
+	assert.False(t, cont.handleRemIpContUpdate(ric.Name))
+	assert.False(t, cont.handleHppUpdate(staleHpp.Name))
+	assert.False(t, cont.handleRemIpContUpdate(staleRic.Name))
+	assert.Empty(t, client.Actions(), "existing CRs must remain intact before the checkpoint")
+	assert.Zero(t, cont.hppQueue.Len())
+	assert.Zero(t, cont.remIpContQueue.Len())
+
+	cont.enableHppSync()
+	// The checkpoint event must leave another pass for a key already in flight.
+	cont.hppQueue.Done(inFlightHpp)
+	for _, tc := range []struct {
+		queue   workqueue.RateLimitingInterface
+		handler func(string) bool
+		keys    []string
+	}{
+		{cont.hppQueue, cont.handleHppUpdate, []string{hpp.Name, staleHpp.Name}},
+		{cont.remIpContQueue, cont.handleRemIpContUpdate, []string{ric.Name, staleRic.Name}},
+	} {
+		var keys []string
+		for range tc.queue.Len() {
+			key := getQueueItem(t, tc.queue).(string)
+			keys = append(keys, key)
+			assert.Zero(t, tc.queue.NumRequeues(key))
+			assert.False(t, tc.handler(key))
+		}
+		assert.ElementsMatch(t, tc.keys, keys)
+	}
+	var actions []string
+	for _, action := range client.Actions() {
+		actions = append(actions, action.GetVerb()+" "+action.GetResource().Resource)
+	}
+	assert.ElementsMatch(t, []string{
+		"update hostprotpols", "delete hostprotpols",
+		"update hostprotremoteipcontainers", "delete hostprotremoteipcontainers",
+	}, actions)
+
+	cont.enableHppSync()
+	assert.Zero(t, cont.hppQueue.Len())
+	assert.Zero(t, cont.remIpContQueue.Len())
+}
+
+type networkPolicyStartupTestQueue struct {
+	workqueue.RateLimitingInterface
+	onAdd  func(interface{})
+	onGet  func(interface{})
+	onDone func(interface{})
+}
+
+func (q *networkPolicyStartupTestQueue) Add(item interface{}) {
+	q.RateLimitingInterface.Add(item)
+	if q.onAdd != nil {
+		q.onAdd(item)
+	}
+}
+
+func (q *networkPolicyStartupTestQueue) Get() (interface{}, bool) {
+	item, shutdown := q.RateLimitingInterface.Get()
+	if !shutdown && q.onGet != nil {
+		q.onGet(item)
+	}
+	return item, shutdown
+}
+
+func (q *networkPolicyStartupTestQueue) Done(item interface{}) {
+	if q.onDone != nil {
+		q.onDone(item)
+	}
+	q.RateLimitingInterface.Done(item)
+}
+
+func TestNetworkPolicyStartupPreservesServicePermits(t *testing.T) {
+	const (
+		hppNamespace = "kube-system"
+		policyKey    = "testns/allow-web"
+		serviceKey   = "testns/web"
+		frontendIP   = "10.96.0.1"
+		backendPort  = 8080
+	)
+	t.Setenv("SYSTEM_NAMESPACE", hppNamespace)
+
+	backend := ingressLifecyclePod("testns", "backend", "web", backendPort)
+	service := npservice("testns", "web", frontendIP, []v1.ServicePort{
+		servicePortNamed("public", v1.ProtocolTCP, 18080, "http"),
+	})
+	service.Spec.Type = v1.ServiceTypeClusterIP
+	slice := servicePolicyTestSlice("web-1", "web", "public", backend.Name, backend.Status.PodIP, v1.ProtocolTCP, backendPort)
+	slice.Endpoints[0].TargetRef = nil
+	protocol, portName := v1.ProtocolTCP, intstr.FromString("http")
+	policy := netpol("testns", "allow-web", &metav1.LabelSelector{}, nil, []v1net.NetworkPolicyEgressRule{{
+		Ports: []v1net.NetworkPolicyPort{{Protocol: &protocol, Port: &portName}},
+	}}, []v1net.PolicyType{v1net.PolicyTypeEgress})
+
+	// Render a complete HPP to represent the policy retained across a restart.
+	previous := newServicePolicyTestController(t, "direct")
+	addIngressLifecyclePod(t, previous, backend)
+	previous.updateCtrNmPortForPod(backend, "testns/backend")
+	addServicePolicyTestService(t, previous, service)
+	publishServicePolicyTestSlice(t, previous, slice)
+	addIngressLifecyclePolicy(t, previous, policy)
+	renderIngressLifecycleQueue(t, previous, "testns/allow-web")
+	assert.Equal(ingressLifecycleFatalT{t}, []string{"tcp/18080/" + frontendIP}, servicePolicyTestFrontendPorts(t, previous, policy))
+	hash, err := util.CreateCanonicalHashFromNetPol(policy)
+	assert.NoError(ingressLifecycleFatalT{t}, err)
+	hppName := strings.ReplaceAll(previous.aciNameForKey("np", hash), "_", "-")
+	oldHpp := previous.hppDirRef[hppName].HppCr
+	ricName := util.CreateHashFromNetPolPeersWithNamedPort(nil, policy.Namespace, "tcp", "http", "8080") + "-ipv4"
+	assert.Equal(ingressLifecycleFatalT{t}, []string{backend.Status.PodIP}, previous.remoteIpCache[ricName])
+	oldRic := &hppv1.HostprotRemoteIpContainer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: hppNamespace, Name: ricName},
+		Spec:       hppv1.HostprotRemoteIpContainerSpec{HostprotRemoteIps: []string{backend.Status.PodIP}},
+	}
+	previous.createStaticNetPolCrs()
+	retained := []runtime.Object{oldRic}
+	for _, ref := range previous.hppDirRef {
+		retained = append(retained, ref.HppCr.DeepCopy())
+	}
+
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		newPort    int32
+		wantUpdate bool
+	}{
+		{name: "normal HPP", mode: "legacy", newPort: 18080},
+		{name: "HPP optimised", mode: "optimized", newPort: 18080},
+		{name: "HPP Direct unchanged", mode: "direct", newPort: 18080},
+		{name: "HPP Direct frontend change", mode: "direct", newPort: 18081, wantUpdate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cont := newServicePolicyTestController(t, tc.mode)
+			env := cont.env.(*K8sEnvironment)
+			cont.config.DisablePeriodicSnatGlobalInfoSync = true
+			cont.fakeNamespaceSource.Add(namespaceLabel("testns", nil))
+			cont.fakePodSource.Add(backend.DeepCopy())
+			cont.fakeServiceSource.Add(service.DeepCopy())
+			cont.fakeEndpointSliceSource.Add(slice.DeepCopy())
+			cont.fakeNetworkPolicySource.Add(policy.DeepCopy())
+			client := fake.NewSimpleClientset(retained...)
+			if cont.config.EnableHppDirect {
+				env.hppClient = client
+				cont.initHppInformerFromClient(client)
+				cont.initHppRemoteIpInformerFromClient(client)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var policyCheckpoints atomic.Int32
+			var policyRerendered atomic.Bool
+			firstRenderDone, completeFirstRender := make(chan struct{}), make(chan struct{})
+			firstPolicyCheckpoint, secondPolicyCheckpoint := make(chan struct{}), make(chan struct{})
+			releaseRerender := make(chan struct{})
+			policyRenders := 0
+			cont.netPolQueue = &networkPolicyStartupTestQueue{
+				RateLimitingInterface: cont.netPolQueue,
+				onAdd: func(item interface{}) {
+					if _, checkpoint := item.(chan struct{}); !checkpoint {
+						return
+					}
+					switch policyCheckpoints.Add(1) {
+					case 1:
+						close(firstPolicyCheckpoint)
+					case 2:
+						close(secondPolicyCheckpoint)
+					}
+				},
+				onGet: func(item interface{}) {
+					if item == policyKey && policyRenders == 1 {
+						select {
+						case <-releaseRerender:
+						case <-ctx.Done():
+						}
+					}
+				},
+				onDone: func(item interface{}) {
+					if item != policyKey {
+						return
+					}
+					policyRenders++
+					if policyRenders > 1 {
+						policyRerendered.Store(true)
+						return
+					}
+					// Keep the key in flight after its first render. Once the
+					// slice requeues it, Done will move it behind the marker.
+					close(firstRenderDone)
+					select {
+					case <-completeFirstRender:
+					case <-ctx.Done():
+					}
+				},
+			}
+			sliceRead, releaseSlice := make(chan struct{}), make(chan struct{})
+			cont.endpointSliceIndexer = &servicePolicyTestIndexer{
+				Indexer: cont.endpointSliceIndexer,
+				afterRead: func() {
+					close(sliceRead)
+					select {
+					case <-releaseSlice:
+					case <-ctx.Done():
+					}
+				},
+			}
+
+			wait := func(done <-chan struct{}, what string) {
+				t.Helper()
+				select {
+				case <-done:
+				case <-ctx.Done():
+					t.Fatalf("timed out waiting for %s", what)
+				}
+			}
+			started := make(chan struct{})
+			go func() {
+				cont.Run(ctx.Done())
+				close(started)
+			}()
+			wait(sliceRead, "the initial EndpointSlice reconciliation")
+			wait(firstRenderDone, "a policy render before EndpointSlice reconciliation")
+			wait(started, "controller startup")
+			if cont.config.EnableHppDirect {
+				cont.hppMutex.Lock()
+				partial := cont.hppDirRef[hppName]
+				cont.hppMutex.Unlock()
+				assert.Equal(t, hppName, partial.HppCr.Name)
+				for _, subject := range partial.HppCr.Spec.HostprotSubj {
+					for _, rule := range subject.HostprotRule {
+						assert.Empty(t, rule.HostprotServiceRemoteIps)
+					}
+				}
+				assert.False(t, cont.hppSyncEnabled.Load(), "a partial desired HPP must stay unpublished")
+				// The existing HPP and the key from the partial render are both
+				// visible to the active workers before the startup checkpoint.
+				wait(queueCheckpoint(cont.hppQueue), "the HPP worker to handle the partial render")
+				wait(queueCheckpoint(cont.remIpContQueue), "the RIC worker to handle its startup batch")
+				assert.Zero(t, cont.hppQueue.NumRequeues(hppName), "the checkpoint wakes deferred HPP work")
+				assert.Zero(t, cont.remIpContQueue.NumRequeues(ricName), "the checkpoint wakes deferred RIC work")
+				for _, action := range client.Actions() {
+					switch action.GetVerb() {
+					case "update", "delete":
+						t.Errorf("reconciled an existing CR before the checkpoint: %s %s",
+							action.GetVerb(), action.GetResource().Resource)
+					}
+				}
+			} else {
+				assert.Empty(t, servicePolicyTestFrontendPorts(t, cont, policy))
+			}
+
+			// These fake CRD queues participate in the APIC hook but carry no
+			// configuration here. Exercise the same APIC checkpoint in all modes.
+			for _, queue := range []workqueue.RateLimitingInterface{cont.qosQueue, cont.netflowQueue, cont.erspanQueue} {
+				go cont.processReconcileQueue(queue, nil, ctx.Done())
+			}
+			fullSyncDone := make(chan struct{})
+			go func() {
+				cont.apicConn.FullSyncHook()
+				close(fullSyncDone)
+			}()
+			if tc.wantUpdate {
+				assert.True(ingressLifecycleFatalT{t}, cache.WaitForCacheSync(ctx.Done(), cont.serviceInformer.HasSynced))
+				original, found, err := cont.serviceIndexer.GetByKey(serviceKey)
+				assert.NoError(ingressLifecycleFatalT{t}, err)
+				assert.True(ingressLifecycleFatalT{t}, found)
+				updated := original.(*v1.Service).DeepCopy()
+				updated.Spec.Ports[0].Port = tc.newPort
+				assert.NoError(ingressLifecycleFatalT{t}, cont.serviceIndexer.Update(updated))
+				cont.serviceUpdated(original, updated)
+			}
+			close(releaseSlice)
+			wait(firstPolicyCheckpoint, "a NetworkPolicy checkpoint after EndpointSlice reconciliation")
+			close(completeFirstRender)
+			select {
+			case <-secondPolicyCheckpoint:
+			case <-fullSyncDone:
+				t.Fatal("APIC full sync passed the pending policy rerender")
+			case <-ctx.Done():
+				t.Fatal("the pending policy rerender did not enter a second checkpoint")
+			}
+			if cont.config.EnableHppDirect {
+				assert.False(t, cont.hppSyncEnabled.Load(), "the pending rerender must keep existing CRs gated")
+			}
+			close(releaseRerender)
+
+			wantPermit := fmt.Sprintf("tcp/%d/%s", tc.newPort, frontendIP)
+			if !cont.config.EnableHppDirect {
+				wait(fullSyncDone, "the APIC full sync checkpoint")
+				assert.True(t, policyRerendered.Load(), "APIC must wait for the render requested by the slice worker")
+				assert.Equal(t, []string{wantPermit}, servicePolicyTestFrontendPorts(t, cont, policy))
+				return
+			}
+			tu.WaitFor(t, "the HPP Direct checkpoint", 5*time.Second, func(bool) (bool, error) {
+				return cont.hppSyncEnabled.Load(), nil
+			})
+			if tc.wantUpdate {
+				tu.WaitFor(t, "the deferred HPP update", 5*time.Second, func(bool) (bool, error) {
+					for _, action := range client.Actions() {
+						if action.Matches("update", "hostprotpols") {
+							return true, nil
+						}
+					}
+					return false, nil
+				})
+			}
+			wait(queueCheckpoint(cont.hppQueue), "the HPP worker to process the completed render")
+			wait(queueCheckpoint(cont.remIpContQueue), "the RIC worker to process the completed render")
+			wantSpec := oldHpp.DeepCopy().Spec
+			for i, rule := range wantSpec.HostprotSubj[0].HostprotRule {
+				if len(rule.HostprotServiceRemoteIps) != 0 {
+					wantSpec.HostprotSubj[0].HostprotRule[i].Name = fmt.Sprintf("service_tcp_%d-ipv4", tc.newPort)
+					wantSpec.HostprotSubj[0].HostprotRule[i].FromPort = fmt.Sprint(tc.newPort)
+				}
+			}
+			sawUpdate := false
+			for _, action := range client.Actions() {
+				switch action.GetVerb() {
+				case "update":
+					if assert.Equal(t, "hostprotpols", action.GetResource().Resource, "the direct Pod destination has not changed") {
+						updated := action.(clienttesting.UpdateAction).GetObject().(*hppv1.HostprotPol)
+						assert.Equal(t, wantSpec, updated.Spec)
+						sawUpdate = true
+					}
+				case "create", "delete":
+					t.Errorf("unexpected HPP Direct write during restart: %s %s", action.GetVerb(), action.GetResource().Resource)
+				}
+			}
+			assert.Equal(t, tc.wantUpdate, sawUpdate)
+
+			actual, err := client.AciV1().HostprotPols(hppNamespace).Get(ctx, hppName, metav1.GetOptions{})
+			assert.NoError(ingressLifecycleFatalT{t}, err)
+			assert.Equal(t, wantSpec, actual.Spec, "preserve the direct Pod permit alongside the Service permit")
 		})
 	}
 }
@@ -5621,6 +6006,7 @@ func TestUpdateClearNodeHostprotRemoteIpContainer(t *testing.T) {
 	cont := getContWithEnabledLocalHpp()
 	cont.run()
 	defer cont.stop()
+	cont.enableHppSync() // The unit-test APIC has no FullSyncHook to open the gate.
 
 	nodeIps := map[string]bool{
 		"192.168.10.45": true,
@@ -5688,6 +6074,7 @@ func TestCreateNodeHostProtPol(t *testing.T) {
 	cont := getContWithEnabledLocalHpp()
 	cont.run()
 	defer cont.stop()
+	cont.enableHppSync() // The unit-test APIC has no FullSyncHook to open the gate.
 
 	os.Setenv("SYSTEM_NAMESPACE", "kube-system")
 
