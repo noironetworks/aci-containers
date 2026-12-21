@@ -434,11 +434,7 @@ func (env *K8sEnvironment) PrepareRun(stopCh <-chan struct{}) error {
 		cont.deploymentInformer.HasSynced)
 
 	if !cont.isCNOEnabled() && !cont.config.DisableHppRendering {
-		if cache.WaitForCacheSync(stopCh, cont.networkPolicyInformer.HasSynced) {
-			if cont.config.EnableHppDirect {
-				go cont.enableHppSyncAfterCheckpoint(stopCh)
-			}
-		}
+		cache.WaitForCacheSync(stopCh, cont.networkPolicyInformer.HasSynced)
 	}
 
 	cont.log.Info("Cache sync successful")

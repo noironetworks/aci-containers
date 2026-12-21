@@ -241,7 +241,7 @@ func (cont *AciController) handlePodUpdate(pod *v1.Pod) bool {
 	}
 	cont.indexMutex.Unlock()
 	if !podutil.IsPodTerminal(pod) {
-		go cont.updateCtrNmPortForPod(pod, podkey)
+		cont.updateCtrNmPortForPod(pod, podkey)
 	}
 	return false
 }
