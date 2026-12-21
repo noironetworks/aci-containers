@@ -28,6 +28,7 @@ import (
 	tu "github.com/noironetworks/aci-containers/pkg/testutil"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -215,6 +216,116 @@ func TestSnatGraph(t *testing.T) {
 	sgWait(t, "snat graph deleted", cont, expectedNoSnat)
 	cont.stop()
 }
+
+// snatRedirectNodes returns the sorted redirect destination node names for
+// each vnsSvcRedirectPol in the desired state of key.
+func snatRedirectNodes(cont *testAciController, key string) map[string][]string {
+	res := make(map[string][]string)
+	for _, obj := range cont.apicConn.GetDesiredState(key) {
+		body, ok := obj["vnsSvcRedirectPol"]
+		if !ok {
+			continue
+		}
+		nodes := []string{}
+		for _, child := range body.Children {
+			if dst, ok := child["vnsRedirectDest"]; ok {
+				nodes = append(nodes, dst.Attributes["descr"].(string))
+			}
+		}
+		sort.Strings(nodes)
+		res[obj.GetDn()] = nodes
+	}
+	return res
+}
+
+func TestSnatGraphNodeRedirectExcludeLabelChange(t *testing.T) {
+	cont := sgCont()
+	name := "kube_snat_" + snatGraphName
+	cont.config.AciVmmDomain = "kube"
+	cont.config.AciVmmController = "kube"
+	cont.config.MaxSvcGraphNodes = 2
+	cont.config.NodeSnatRedirectExclude = []NodeSnatRedirectExclude{
+		{Group: "single", Labels: []string{"excl"}},
+		{Group: "multi", Labels: []string{"a", "b"}},
+	}
+
+	node1 := node("node1")
+	node1.ObjectMeta.Annotations[metadata.ServiceEpAnnotation] =
+		"{\"health-group-dn\":\"uni/tn-common/svcCont/redirectHealthGroup-kube_svc_node1\",\"mac\":\"8a:35:a1:a6:e4:60\",\"ipv4\":\"10.6.1.1\"}"
+	node2 := node("node2")
+	node2.ObjectMeta.Annotations[metadata.ServiceEpAnnotation] =
+		"{\"health-group-dn\":\"uni/tn-common/svcCont/redirectHealthGroup-kube_svc_node2\",\"mac\":\"a2:7e:45:57:a0:d4\",\"ipv4\":\"10.6.1.2\"}"
+	node2.ObjectMeta.Labels = map[string]string{"node-role.kubernetes.io/worker": ""}
+
+	opflexDevice := func(dn, host, path string) apicapi.ApicObject {
+		dev := apicapi.EmptyApicObject("opflexODev", dn)
+		dev.SetAttr("hostName", host)
+		dev.SetAttr("fabricPathDn", path)
+		dev.SetAttr("devType", "k8s")
+		dev.SetAttr("domName", "kube")
+		dev.SetAttr("ctrlrName", "kube")
+		dev.SetAttr("state", "connected")
+		return dev
+	}
+
+	cont.fakeNodeSource.Add(node1)
+	cont.fakeNodeSource.Add(node2)
+	cont.run()
+	defer cont.stop()
+	cont.fakeSnatPolicySource.Add(testsnatpolicy("testpolicy", "common",
+		"deployment", []string{"10.4.2.2"}, map[string]string{"lab_key": "lab_value"}))
+	cont.opflexDeviceChanged(opflexDevice("dev1", "node1",
+		"topology/pod-1/paths-301/pathep-[eth1/33]"))
+	cont.opflexDeviceChanged(opflexDevice("dev2", "node2",
+		"topology/pod-1/paths-301/pathep-[eth1/34]"))
+
+	waitRedirectNodes := func(desc string, want []string) {
+		tu.WaitFor(t, desc, 5*time.Second, func(last bool) (bool, error) {
+			got := snatRedirectNodes(cont, name)
+			if !tu.WaitCondition(t, last, func() bool { return len(got) > 0 },
+				desc+": no SNAT redirect policy") {
+				return false, nil
+			}
+			for dn, nodes := range got {
+				if !tu.WaitEqual(t, last, want, nodes, desc+": "+dn) {
+					return false, nil
+				}
+			}
+			return true, nil
+		})
+	}
+	// Each update is a label-only change applied to the node as already
+	// processed by the controller, so the service EP annotation is unchanged.
+	setRoles := func(roles ...string) {
+		cached, exists, err := cont.nodeIndexer.GetByKey("node2")
+		if !assert.NoError(t, err) || !assert.True(t, exists) {
+			t.FailNow()
+		}
+		updated := cached.(*v1.Node).DeepCopy()
+		updated.ObjectMeta.Labels = map[string]string{"node-role.kubernetes.io/worker": ""}
+		for _, role := range roles {
+			updated.ObjectMeta.Labels["node-role.kubernetes.io/"+role] = ""
+		}
+		cont.fakeNodeSource.Modify(updated)
+	}
+
+	both := []string{"node1", "node2"}
+	onlyNode1 := []string{"node1"}
+	waitRedirectNodes("baseline", both)
+
+	setRoles("excl")
+	waitRedirectNodes("enter single-label exclude group", onlyNode1)
+	setRoles()
+	waitRedirectNodes("leave single-label exclude group", both)
+
+	setRoles("a")
+	waitRedirectNodes("partial multi-label match", both)
+	setRoles("a", "b")
+	waitRedirectNodes("enter multi-label exclude group", onlyNode1)
+	setRoles("b")
+	waitRedirectNodes("leave multi-label exclude group", both)
+}
+
 func snatPolicyCount(t *testing.T, desc string, cont *testAciController, count int) {
 	tu.WaitFor(t, desc, 100*time.Millisecond, func(last bool) (bool, error) {
 		if len(cont.snatPolicyCache) != count {
