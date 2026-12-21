@@ -62,8 +62,9 @@ func (cont *AciController) initNodeInformerBase(listWatch *cache.ListWatch) {
 				cont.syncPodNet(obj) // update cache
 				cont.nodeChanged(obj)
 			},
-			UpdateFunc: func(_ interface{}, obj interface{}) {
-				cont.nodeChanged(obj)
+			UpdateFunc: func(oldObj interface{}, newObj interface{}) {
+				cont.nodeChanged(newObj)
+				cont.snatRedirectExcludeChanged(oldObj, newObj)
 			},
 			DeleteFunc: func(obj interface{}) {
 				cont.nodeDeleted(obj)
@@ -254,6 +255,30 @@ func (cont *AciController) nodeChangedByName(nodeName string) {
 	if exists && node != nil {
 		cont.nodeChanged(node)
 	}
+}
+
+// node-snat-redirect-exclude is evaluated only when the global SNAT graph is
+// rendered, so a label update that moves a node into or out of the exclude set
+// must trigger a SNAT resync to refresh the redirect destinations.
+func (cont *AciController) snatRedirectExcludeChanged(oldObj, newObj interface{}) {
+	if cont.isCNOEnabled() || len(cont.config.NodeSnatRedirectExclude) == 0 {
+		return
+	}
+	oldNode, oldOk := oldObj.(*v1.Node)
+	newNode, newOk := newObj.(*v1.Node)
+	if !oldOk || !newOk {
+		return
+	}
+	wasExcluded := cont.nodeLabelsInExcludeList(oldNode.ObjectMeta.Labels)
+	isExcluded := cont.nodeLabelsInExcludeList(newNode.ObjectMeta.Labels)
+	if wasExcluded == isExcluded {
+		return
+	}
+	cont.log.WithFields(logrus.Fields{
+		"Node":     newNode.ObjectMeta.Name,
+		"Excluded": isExcluded,
+	}).Info("Node SNAT redirect exclusion changed, resyncing SNAT policies")
+	cont.snatFullSync()
 }
 
 func (cont *AciController) nodeChanged(obj interface{}) {
