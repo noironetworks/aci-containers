@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 )
 
 type ingressNamedPortState struct {
@@ -27,7 +28,7 @@ type ingressNamedPortState struct {
 }
 
 func getIngressNamedPortState(pod *v1.Pod) ingressNamedPortState {
-	if pod == nil || pod.Spec.HostNetwork || pod.Status.PodIP == "" {
+	if pod == nil || pod.Spec.HostNetwork || pod.Status.PodIP == "" || podutil.IsPodTerminal(pod) {
 		return ingressNamedPortState{}
 	}
 	// Detect IP assignment even when the Pod has no named ports.

@@ -19,6 +19,7 @@ package controller
 import (
 	"fmt"
 	"maps"
+	"net"
 	"reflect"
 	"slices"
 	"strconv"
@@ -52,6 +53,8 @@ const (
 	depFaultCode = 12
 )
 
+const podIPIndex = "ip"
+
 func (cont *AciController) initPodInformerFromClient(
 	kubeClient kubernetes.Interface) {
 	cont.initPodInformerBase(
@@ -74,8 +77,73 @@ func (cont *AciController) initPodInformerBase(listWatch *cache.ListWatch) {
 				cont.podDeleted(obj)
 			},
 		},
-		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+		cache.Indexers{
+			cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+			podIPIndex: func(obj interface{}) ([]string, error) {
+				return podIPIndexKeys(obj.(*v1.Pod)), nil
+			},
+		},
 	)
+}
+
+// podIPIndexKeys normalizes addresses so Pod and EndpointSlice lookups agree.
+// Exclude terminal Pods because their status can retain a released IP. Keep
+// host-network Pods so EndpointSlice resolution can detect shared node IPs.
+func podIPIndexKeys(pod *v1.Pod) []string {
+	if pod == nil || podutil.IsPodTerminal(pod) {
+		return nil
+	}
+	addresses := ipsForPod(pod)
+	normalized := addresses[:0]
+	for _, address := range addresses {
+		if ip := net.ParseIP(address); ip != nil {
+			normalized = append(normalized, ip.String())
+		}
+	}
+	return normalized
+}
+
+func (cont *AciController) queueEndpointSlicesForPod(pod *v1.Pod) {
+	if cont.config.DisableHppRendering || cont.endpointSliceIndexer == nil {
+		return
+	}
+	for _, address := range podIPIndexKeys(pod) {
+		cont.queueEndpointSlicesForAddress(address)
+	}
+}
+
+// queueEndpointSlicesForPodAddressChange handles updates within one Pod UID.
+// Port declarations are fixed for that UID, so refresh named-port resolutions
+// only for addresses the Pod gained or lost.
+func (cont *AciController) queueEndpointSlicesForPodAddressChange(oldPod, newPod *v1.Pod) {
+	if cont.config.DisableHppRendering || cont.endpointSliceIndexer == nil {
+		return
+	}
+	oldIPs, newIPs := podIPIndexKeys(oldPod), podIPIndexKeys(newPod)
+	// Pod status allows one address per family.
+	for _, address := range oldIPs {
+		if !slices.Contains(newIPs, address) {
+			cont.queueEndpointSlicesForAddress(address)
+		}
+	}
+	for _, address := range newIPs {
+		if !slices.Contains(oldIPs, address) {
+			cont.queueEndpointSlicesForAddress(address)
+		}
+	}
+}
+
+func (cont *AciController) queueEndpointSlicesForAddress(address string) {
+	// A Pod event can arrive before the policy worker reconciles an indexed
+	// EndpointSlice. The informer lookup still finds that slice.
+	keys, err := cont.endpointSliceIndexer.IndexKeys(endpointSliceAddressIndex, address)
+	if err != nil {
+		cont.log.WithError(err).Error("Could not look up EndpointSlices by Pod IP")
+		return
+	}
+	for _, key := range keys {
+		cont.endpointSlicePolicyQueue.Add(key)
+	}
 }
 
 func podLogger(log *logrus.Logger, pod *v1.Pod) *logrus.Entry {
@@ -172,7 +240,9 @@ func (cont *AciController) handlePodUpdate(pod *v1.Pod) bool {
 		cont.addPodToNode(pod.Spec.NodeName, podkey)
 	}
 	cont.indexMutex.Unlock()
-	go cont.updateCtrNmPortForPod(pod, podkey)
+	if !podutil.IsPodTerminal(pod) {
+		go cont.updateCtrNmPortForPod(pod, podkey)
+	}
 	return false
 }
 
@@ -238,6 +308,7 @@ func (cont *AciController) podAdded(obj interface{}) {
 		cont.netPolIngressPods.UpdatePodNoCallback(pod)
 		cont.netPolEgressPods.UpdatePodNoCallback(pod)
 		cont.queueIngressNamedPortUpdates(npKeys, ingressState)
+		cont.queueEndpointSlicesForPod(pod)
 	}
 	cont.queuePodUpdate(pod)
 	cont.checkIfEpgExistPod(pod)
@@ -253,19 +324,25 @@ func (cont *AciController) podUpdated(oldobj, newobj interface{}) {
 	podIPChanged := oldpod.Status.PodIP != newpod.Status.PodIP
 	labelsChanged := !reflect.DeepEqual(oldpod.ObjectMeta.Labels, newpod.ObjectMeta.Labels)
 	if podIPChanged || labelsChanged {
-		shouldqueue =
-			cont.depPods.UpdatePodNoCallback(newpod) || shouldqueue
+		shouldqueue = cont.depPods.UpdatePodNoCallback(newpod)
 	}
 	if !cont.isCNOEnabled() {
 		oldIngressState := getIngressNamedPortState(oldpod)
 		newIngressState := getIngressNamedPortState(newpod)
+		terminal := podutil.IsPodTerminal(newpod)
+		terminalStateChanged := podutil.IsPodTerminal(oldpod) != terminal
+		podReplaced := oldpod.UID != newpod.UID
 		var npKeys []string
-		if labelsChanged || oldIngressState.fingerprint != newIngressState.fingerprint {
+		if labelsChanged || terminalStateChanged || oldIngressState.fingerprint != newIngressState.fingerprint {
 			_, npKeys = cont.netPolPods.UpdatePodNoCallbackWithHash(newpod, newIngressState.fingerprint)
 		}
 		if podIPChanged || labelsChanged {
 			shouldqueue =
 				cont.erspanPolPods.UpdatePodNoCallback(newpod) || shouldqueue
+		}
+		// A completed Pod can keep the same labels and IP. Reconcile its peer
+		// memberships so previously rendered permits are withdrawn on phase change.
+		if podIPChanged || labelsChanged || terminalStateChanged {
 			shouldqueue =
 				cont.netPolIngressPods.UpdatePodNoCallback(newpod) || shouldqueue
 			shouldqueue =
@@ -273,6 +350,25 @@ func (cont *AciController) podUpdated(oldobj, newobj interface{}) {
 		}
 		// Queue Netpol updates only after the local indexes have been updated.
 		cont.queueIngressNamedPortUpdates(npKeys, oldIngressState, newIngressState)
+		if podReplaced || (terminalStateChanged && terminal) {
+			// ctrPortNameCache identifies Pods by namespace/name. A relist can
+			// deliver a new UID for that key, so retire the old port declarations.
+			cont.retireCtrNamedPortsForPod(oldpod)
+		}
+		// The kubelet preserves terminal phases for a Pod UID. A replacement with
+		// unchanged labels and IP still needs to register its port declarations.
+		shouldqueue = shouldqueue || (podReplaced && !terminal)
+		switch {
+		case podReplaced:
+			// Refresh slices for both Pods because a replacement can change the
+			// port declarations even at an address it reuses.
+			cont.queueEndpointSlicesForPod(oldpod)
+			cont.queueEndpointSlicesForPod(newpod)
+		case terminalStateChanged && terminal:
+			cont.queueEndpointSlicesForPod(oldpod)
+		case podIPChanged || !slices.Equal(oldpod.Status.PodIPs, newpod.Status.PodIPs):
+			cont.queueEndpointSlicesForPodAddressChange(oldpod, newpod)
+		}
 	}
 	if !reflect.DeepEqual(oldpod.ObjectMeta.Annotations,
 		newpod.ObjectMeta.Annotations) {
@@ -322,6 +418,7 @@ func (cont *AciController) podDeleted(obj interface{}) {
 		cont.netPolIngressPods.DeletePod(pod)
 		cont.netPolEgressPods.DeletePod(pod)
 		cont.queueIngressNamedPortUpdates(npKeys, ingressState)
+		cont.queueEndpointSlicesForPod(pod)
 	}
 
 	cont.indexMutex.Lock()
@@ -371,6 +468,27 @@ func (cont *AciController) updateCtrNmPortForPod(pod *v1.Pod, podkey string) {
 func (cont *AciController) deleteCtrNmPortForPod(pod *v1.Pod, podkey string) {
 	cont.indexMutex.Lock()
 	cont.removePodFromNode(pod.Spec.NodeName, podkey)
+	nmport := cont.removeCtrNamedPortsLocked(pod, podkey)
+	cont.indexMutex.Unlock()
+	if nmport {
+		cont.queueEgressNamedPortPoliciesForPod(pod)
+	}
+}
+
+func (cont *AciController) retireCtrNamedPortsForPod(pod *v1.Pod) {
+	podkey, err := cache.MetaNamespaceKeyFunc(pod)
+	if err != nil {
+		return
+	}
+	cont.indexMutex.Lock()
+	nmport := cont.removeCtrNamedPortsLocked(pod, podkey)
+	cont.indexMutex.Unlock()
+	if nmport {
+		cont.queueEgressNamedPortPoliciesForPod(pod)
+	}
+}
+
+func (cont *AciController) removeCtrNamedPortsLocked(pod *v1.Pod, podkey string) bool {
 	nmport := false
 	for container := range podutil.ContainerIter(&pod.Spec, podutil.Containers|podutil.InitContainers) {
 		for _, ctrportspec := range container.Ports {
@@ -393,10 +511,12 @@ func (cont *AciController) deleteCtrNmPortForPod(pod *v1.Pod, podkey string) {
 			}
 		}
 	}
-	var policyKeys []string
-	if nmport {
-		policyKeys = slices.Collect(maps.Keys(cont.nmPortNp))
-	}
+	return nmport
+}
+
+func (cont *AciController) queueEgressNamedPortPoliciesForPod(pod *v1.Pod) {
+	cont.indexMutex.Lock()
+	policyKeys := slices.Collect(maps.Keys(cont.nmPortNp))
 	cont.indexMutex.Unlock()
 	for _, npkey := range policyKeys {
 		if !cont.podMatchesEgressNamedPort(npkey, pod) {

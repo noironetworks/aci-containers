@@ -92,6 +92,7 @@ type PodSelectorIndex struct {
 	updatePod   UpdateFunc
 	updateObj   UpdateFunc
 	podHashFunc PodHashFunc
+	podFilter   func(*v1.Pod) bool
 
 	indexMutex sync.Mutex
 
@@ -143,6 +144,12 @@ func (i *PodSelectorIndex) SetObjUpdateCallback(updateObj UpdateFunc) {
 // hash changes, the object update callback will be called
 func (i *PodSelectorIndex) SetPodHashFunc(podHashFunc PodHashFunc) {
 	i.podHashFunc = podHashFunc
+}
+
+// SetPodFilter limits which Pods can match selectors. Set it before processing
+// events. A nil filter accepts all Pods.
+func (i *PodSelectorIndex) SetPodFilter(filter func(*v1.Pod) bool) {
+	i.podFilter = filter
 }
 
 // Get the selector objects that match a given pod
@@ -220,6 +227,10 @@ func (i *PodSelectorIndex) UpdatePodNoCallbackWithHash(pod *v1.Pod, fingerprint 
 
 // An empty hash is valid for indexes with no hash function.
 func (i *PodSelectorIndex) updatePodIndex(pod *v1.Pod, podHash string) (bool, set) {
+	if i.podFilter != nil && !i.podFilter(pod) {
+		updatedObjs := i.deletePodIndex(pod)
+		return len(updatedObjs) != 0, updatedObjs
+	}
 	podkey, err := cache.MetaNamespaceKeyFunc(pod)
 	if err != nil {
 		i.log.Error("Could not create pod key: ", err)
@@ -395,6 +406,9 @@ func (i *PodSelectorIndex) updateSelectorObjForNs(obj interface{},
 				ns, selector,
 				func(podobj interface{}) {
 					pod := podobj.(*v1.Pod)
+					if i.podFilter != nil && !i.podFilter(pod) {
+						return
+					}
 					podkey, err := cache.MetaNamespaceKeyFunc(pod)
 					if err != nil {
 						i.log.Error("Could not create pod key: ", err)

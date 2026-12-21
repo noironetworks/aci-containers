@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	k8util "k8s.io/kubectl/pkg/util"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 
 	"github.com/noironetworks/aci-containers/pkg/apicapi"
 	hppv1 "github.com/noironetworks/aci-containers/pkg/hpp/apis/aci.hpp/v1"
@@ -143,6 +144,12 @@ func (cont *AciController) ingressPodSelector(np *v1net.NetworkPolicy) []index.P
 }
 
 func (cont *AciController) initNetPolPodIndex() {
+	// Completed Pods can retain their labels and IPs after CNI releases the
+	// addresses. Filter completed Pods on Pod events and selector rebuilds to
+	// avoid permits based on the previous holder of an IP.
+	nonTerminalPod := func(pod *v1.Pod) bool {
+		return !podutil.IsPodTerminal(pod)
+	}
 	cont.netPolPods = index.NewPodSelectorIndex(
 		cont.log,
 		cont.podIndexer, cont.namespaceIndexer, cont.networkPolicyIndexer,
@@ -153,6 +160,7 @@ func (cont *AciController) initNetPolPodIndex() {
 				&np.Spec.PodSelector)
 		},
 	)
+	cont.netPolPods.SetPodFilter(nonTerminalPod)
 	cont.netPolPods.SetPodUpdateCallback(func(podkey string) {
 		podobj, exists, err := cont.podIndexer.GetByKey(podkey)
 		if exists && err == nil {
@@ -171,6 +179,7 @@ func (cont *AciController) initNetPolPodIndex() {
 			return cont.ingressPodSelector(obj.(*v1net.NetworkPolicy))
 		},
 	)
+	cont.netPolIngressPods.SetPodFilter(nonTerminalPod)
 	cont.netPolEgressPods = index.NewPodSelectorIndex(
 		cont.log,
 		cont.podIndexer, cont.namespaceIndexer, cont.networkPolicyIndexer,
@@ -179,6 +188,7 @@ func (cont *AciController) initNetPolPodIndex() {
 			return cont.egressPodSelector(obj.(*v1net.NetworkPolicy))
 		},
 	)
+	cont.netPolEgressPods.SetPodFilter(nonTerminalPod)
 	npupdate := func(npkey string) {
 		npobj, exists, err := cont.networkPolicyIndexer.GetByKey(npkey)
 		if exists && err == nil {
@@ -989,8 +999,7 @@ func (cont *AciController) getPodPortNumsFromPortName(podKeys []string, portName
 		podobj, exists, err := cont.podIndexer.GetByKey(podkey)
 		if exists && err == nil {
 			pod := podobj.(*v1.Pod)
-			// Exclude HostNetwork pods and pods without an IP address.
-			if ingress && (pod.Spec.HostNetwork || pod.Status.PodIP == "") {
+			if podutil.IsPodTerminal(pod) || (ingress && (pod.Spec.HostNetwork || pod.Status.PodIP == "")) {
 				continue
 			}
 			port, err := k8util.LookupContainerPortNumberByName(*pod, portName)
@@ -1539,6 +1548,11 @@ func (cont *AciController) getNamedPortIPMap(portName string) map[int][]string {
 				continue
 			}
 			pod := podobj.(*v1.Pod)
+			// The Pod informer can report completion before ctrPortNameCache
+			// drops that Pod's declarations.
+			if podutil.IsPodTerminal(pod) {
+				continue
+			}
 			for _, ip := range ipsForPod(pod) {
 				result[portNum] = append(result[portNum], ip)
 			}
@@ -2630,13 +2644,12 @@ func (cont *AciController) updateServicePolicyRegistrationLocked(key string, np 
 	}
 }
 
-// servicePolicyCandidateKeys finds potential consumers from representative
-// Pod and IP matches. With discoverByPort set, it includes the by-port policy set.
+// servicePolicyCandidateKeys finds candidates from IPBlock CIDRs covering
+// representative backend IPs and selectors matching Pods that claim those IPs.
 func (cont *AciController) servicePolicyCandidateKeys(changes []servicePolicyChange, discoverByPort bool) map[string]bool {
-	representativeIPs, representativePodKeys := changes[0].representativeIPs, changes[0].representativePodKeys
+	representativeIPs := changes[0].representativeIPs
 	for _, change := range changes[1:] {
 		maps.Copy(representativeIPs, change.representativeIPs)
-		maps.Copy(representativePodKeys, change.representativePodKeys)
 	}
 	cont.indexMutex.Lock()
 	policyKeys := make(map[string]bool)
@@ -2660,9 +2673,14 @@ func (cont *AciController) servicePolicyCandidateKeys(changes []servicePolicyCha
 	}
 	cont.indexMutex.Unlock()
 	if cont.netPolEgressPods != nil {
-		for podKey := range representativePodKeys {
-			for _, policyKey := range cont.netPolEgressPods.GetObjForPod(podKey) {
-				policyKeys[policyKey] = true
+		for address := range representativeIPs {
+			// Pods sharing a node IP or temporarily claiming the same reused IP
+			// can match different selectors.
+			for _, obj := range cont.podsByIP(address) {
+				pod := obj.(*v1.Pod)
+				for _, policyKey := range cont.netPolEgressPods.GetObjForPod(pod.Namespace + "/" + pod.Name) {
+					policyKeys[policyKey] = true
+				}
 			}
 		}
 	}
