@@ -4682,6 +4682,51 @@ func TestResolveNetPolPeersAndPorts(t *testing.T) {
 	assert.False(t, resolved.addPodSubnetAsRemIp, "addPodSubnetAsRemIp should be false (peer has a pod selector, not allow-all-namespaces)")
 }
 
+func TestResolveNetPolPeersAndPortsCombinedSelectors(t *testing.T) {
+	cont := getContWithEnabledLocalHpp()
+	cont.run()
+	defer cont.stop()
+
+	seedPod := podLabel("destination", "seed", map[string]string{
+		"seed": "true",
+		"role": "api",
+	})
+	seedPod.Status.PodIP = "192.168.0.1"
+	allowedPod := podLabel("allowed", "api", map[string]string{"role": "api"})
+	allowedPod.Status.PodIP = "192.168.0.2"
+	peerPods := []*v1.Pod{seedPod, allowedPod}
+	peerNamespaces := map[string]*v1.Namespace{
+		"destination": namespaceLabel("destination", map[string]string{"team": "destination"}),
+		"allowed":     namespaceLabel("allowed", map[string]string{"team": "allowed"}),
+	}
+	np := netpol("destination", "combined-selectors", &metav1.LabelSelector{}, nil, nil, nil)
+	logger := logrus.New().WithField("test", "combined-peer-selectors")
+
+	// Rule A contributes seedPod to the policy-wide candidate list. Rule B
+	// must still enforce both selectors from its single NetworkPolicyPeer.
+	seedPeers := []v1net.NetworkPolicyPeer{
+		peer(&metav1.LabelSelector{MatchLabels: map[string]string{"seed": "true"}}, nil),
+	}
+	combinedPeers := []v1net.NetworkPolicyPeer{
+		peer(
+			&metav1.LabelSelector{MatchLabels: map[string]string{"role": "api"}},
+			&metav1.LabelSelector{MatchLabels: map[string]string{"team": "allowed"}},
+		),
+	}
+
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			seedResult := cont.resolveNetPolPeersAndPorts(
+				direction, seedPeers, nil, peerPods, peerNamespaces, np, logger)
+			assert.Equal(t, map[string]bool{"192.168.0.1": true}, seedResult.subnetMap)
+
+			combinedResult := cont.resolveNetPolPeersAndPorts(
+				direction, combinedPeers, nil, peerPods, peerNamespaces, np, logger)
+			assert.Equal(t, map[string]bool{"192.168.0.2": true}, combinedResult.subnetMap)
+		})
+	}
+}
+
 func TestBuildLocalNetPolSubjRule(t *testing.T) {
 	cont := getContWithEnabledLocalHpp()
 	cont.run()
