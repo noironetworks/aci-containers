@@ -722,10 +722,27 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 				if addr.IP.To4() == nil || addr.IP.IsLoopback() {
 					continue
 				}
-				anycast = addr.IP.Mask(addr.Mask)
-				anycast[len(anycast)-1] = 32
-				peerIp = addr.IP.Mask(addr.Mask)
-				peerIp[len(peerIp)-1] = 30
+				pool, err := agent.readMatchingTepPool(addr.IPNet)
+				if err == nil && (!pool.VxlanFtepIP.Is4() || !pool.VxlanFtepIP.IsGlobalUnicast() ||
+					!pool.OpflexBootstrapIP.Is4() || !pool.OpflexBootstrapIP.IsGlobalUnicast()) {
+					err = fmt.Errorf("matched TEP pool %s has invalid IPv4 endpoints", pool.Subnet)
+				}
+				if err == nil {
+					anycast = net.IP(pool.VxlanFtepIP.AsSlice())
+					peerIp = net.IP(pool.OpflexBootstrapIP.AsSlice())
+					agent.log.Infof("Using TEP pool %s for infra VLAN address %s: OpFlex %s, VXLAN FTEP %s",
+						pool.Subnet, addr.IPNet, peerIp, anycast)
+					break
+				}
+
+				agent.log.WithError(err).Warnf("Could not use TEP pool for infra VLAN address %s", addr.IPNet)
+				network := addr.IP.Mask(addr.Mask).To4()
+				if network == nil {
+					continue
+				}
+				//fallback to using network portion of the address for anycast and peer IPs
+				anycast = net.IPv4(network[0], network[1], network[2], 32)
+				peerIp = net.IPv4(network[0], network[1], network[2], 30)
 			}
 
 			if anycast == nil {
