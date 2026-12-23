@@ -1072,12 +1072,18 @@ func (cont *AciController) Run(stopCh <-chan struct{}) {
 			<-c
 		}
 		cont.log.Debug("Checkpoint complete")
-		pools, err := cont.readPodTepPools()
+		pools, err := cont.readTepPools(podTepPoolClass)
 		if err != nil {
 			cont.log.WithError(err).Warn("Could not read APIC Pod TEP pools")
 			return
 		}
 		cont.log.Debugf("XXX controller 1 XXX Read %d APIC Pod TEP pools", len(pools))
+		extPools, err := cont.readTepPools(extTepPoolClass)
+		if err != nil {
+			cont.log.WithError(err).Warn("Could not read APIC external TEP pools")
+			return
+		}
+		pools = append(pools, extPools...)
 		data, err := tepPoolConfigMapData(pools)
 		if err != nil {
 			cont.log.WithError(err).Warn("Could not encode TEP pool ConfigMap data")

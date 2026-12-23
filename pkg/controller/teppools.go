@@ -17,7 +17,10 @@ import (
 	"k8s.io/client-go/util/retry"
 )
 
-const podTepPoolClass = "fvTepPoolDef"
+const (
+	podTepPoolClass = "fvTepPoolDef"
+	extTepPoolClass = "fvExtTepPoolDef"
+)
 
 type tepPool struct {
 	Subnet            netip.Prefix
@@ -36,38 +39,36 @@ func tepPoolConfigMapData(pools []tepPool) (map[string]string, error) {
 	}, nil
 }
 
-// readPodTepPools returns the addresses assigned by APIC for ordinary fabric Pods.
-func (cont *AciController) readPodTepPools() ([]tepPool, error) {
-	response, err := cont.apicConn.GetApicResponse("/api/class/" + podTepPoolClass + ".json")
+func (cont *AciController) readTepPools(class string) ([]tepPool, error) {
+	response, err := cont.apicConn.GetApicResponse("/api/class/" + class + ".json")
 	if err != nil {
-		return nil, fmt.Errorf("read APIC %s: %w", podTepPoolClass, err)
+		return nil, fmt.Errorf("read APIC %s: %w", class, err)
 	}
-	return parsePodTepPools(response)
+	return parseTepPools(response, class)
 }
 
-func parsePodTepPools(response apicapi.ApicResponse) ([]tepPool, error) {
-	// fmt.Printf("parsePodTepPools called with %d APIC objects\n", len(response.Imdata))
+func parseTepPools(response apicapi.ApicResponse, class string) ([]tepPool, error) {
 	if response.Imdata == nil {
-		return nil, fmt.Errorf("APIC %s response is missing imdata", podTepPoolClass)
+		return nil, fmt.Errorf("APIC %s response is missing imdata", class)
 	}
 	pools := make([]tepPool, 0, len(response.Imdata))
 	for i, object := range response.Imdata {
-		body := object[podTepPoolClass]
+		body := object[class]
 		if body == nil || len(object) != 1 {
-			return nil, fmt.Errorf("unexpected APIC object in %s response at index %d", podTepPoolClass, i)
+			return nil, fmt.Errorf("unexpected APIC object in %s response at index %d", class, i)
 		}
 		poolCIDR, _ := body.Attributes["tepPool"].(string)
 		subnet, err := netip.ParsePrefix(poolCIDR)
 		if err != nil || !subnet.Addr().Is4() {
-			return nil, fmt.Errorf("invalid tepPool in APIC %s at index %d", podTepPoolClass, i)
+			return nil, fmt.Errorf("invalid tepPool in APIC %s at index %d", class, i)
 		}
 		infraSVI, err := parseTepEndpoint(body.Attributes["infraSVI"])
 		if err != nil {
-			return nil, fmt.Errorf("invalid infraSVI in APIC %s at index %d: %w", podTepPoolClass, i, err)
+			return nil, fmt.Errorf("invalid infraSVI in APIC %s at index %d: %w", class, i, err)
 		}
 		ftep, err := parseTepEndpoint(body.Attributes["fTep"])
 		if err != nil {
-			return nil, fmt.Errorf("invalid fTep in APIC %s at index %d: %w", podTepPoolClass, i, err)
+			return nil, fmt.Errorf("invalid fTep in APIC %s at index %d: %w", class, i, err)
 		}
 		pools = append(pools, tepPool{
 			Subnet:            subnet.Masked(),
