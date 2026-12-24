@@ -778,35 +778,29 @@ func (cont *AciController) queueNetPolUpdate(netpol *v1net.NetworkPolicy) {
 
 func (cont *AciController) peerMatchesPod(npNs string,
 	peer *v1net.NetworkPolicyPeer, pod *v1.Pod, podNs *v1.Namespace) bool {
-	if peer.PodSelector != nil && npNs == pod.ObjectMeta.Namespace {
-		selector, err :=
-			metav1.LabelSelectorAsSelector(peer.PodSelector)
-		if err != nil {
-			cont.log.Error("Could not parse pod selector: ", err)
-		} else {
-			return selector.Matches(labels.Set(pod.ObjectMeta.Labels))
-		}
-	}
 	if peer.NamespaceSelector != nil {
 		selector, err :=
 			metav1.LabelSelectorAsSelector(peer.NamespaceSelector)
 		if err != nil {
 			cont.log.Error("Could not parse namespace selector: ", err)
-		} else {
-			match := selector.Matches(labels.Set(podNs.ObjectMeta.Labels))
-			if match && peer.PodSelector != nil {
-				podSelector, err :=
-					metav1.LabelSelectorAsSelector(peer.PodSelector)
-				if err != nil {
-					cont.log.Error("Could not parse pod selector: ", err)
-				} else {
-					return podSelector.Matches(labels.Set(pod.ObjectMeta.Labels))
-				}
-			}
-			return match
+			return false
 		}
+		if !selector.Matches(labels.Set(podNs.ObjectMeta.Labels)) {
+			return false
+		}
+	} else if peer.PodSelector != nil && npNs != pod.ObjectMeta.Namespace {
+		return false
 	}
-	return false
+	if peer.PodSelector != nil {
+		selector, err :=
+			metav1.LabelSelectorAsSelector(peer.PodSelector)
+		if err != nil {
+			cont.log.Error("Could not parse pod selector: ", err)
+			return false
+		}
+		return selector.Matches(labels.Set(pod.ObjectMeta.Labels))
+	}
+	return peer.NamespaceSelector != nil
 }
 
 func ipsForPod(pod *v1.Pod) []string {
