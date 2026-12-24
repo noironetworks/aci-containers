@@ -626,6 +626,8 @@ func (agent *HostAgent) doDhcpRenew(aciPodSubnet string) {
 }
 
 func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
+	const maxNetlinkDumpAttempts = 3
+
 	if agent.config.OpflexMode == "overlay" {
 		conf = &HostAgentNodeConfig{}
 		conf.OpflexPeerIp = "127.0.0.1"
@@ -644,7 +646,14 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 		return
 	}
 
-	links, err := netlink.LinkList()
+	var links []netlink.Link
+	var err error
+	for attempt := 0; attempt < maxNetlinkDumpAttempts; attempt++ {
+		links, err = netlink.LinkList()
+		if !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	if err != nil {
 		agent.log.Error("Could not enumerate interfaces: ", err)
 		description := "Could_not_enumerate_interfaces"
@@ -707,7 +716,13 @@ func (agent *HostAgent) discoverHostConfig() (conf *HostAgentNodeConfig) {
 			}
 
 			// Find address of link to compute anycast and peer IPs
-			addrs, err := netlink.AddrList(link, 2)
+			var addrs []netlink.Addr
+			for attempt := 0; attempt < maxNetlinkDumpAttempts; attempt++ {
+				addrs, err = netlink.AddrList(link, 2)
+				if !errors.Is(err, netlink.ErrDumpInterrupted) {
+					break
+				}
+			}
 			if err != nil {
 				agent.log.WithFields(logrus.Fields{
 					"name": link.Name,
