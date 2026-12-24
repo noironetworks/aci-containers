@@ -7716,7 +7716,8 @@ func TestBuildLocalNetPolSubjRulesEgressNamedPort(t *testing.T) {
 	// named port "http" resolved to port 80 (portScoped since IPs are per-pod).
 	resolved := &resolvedPeerPorts{
 		entries: []resolvedPortEntry{
-			{proto: "tcp", portName: "http", fromPort: "80", portScoped: true},
+			{proto: "tcp", portName: "http", fromPort: "80", portScoped: true,
+				ipsV4: []string{"10.1.1.10"}},
 		},
 	}
 
@@ -7731,6 +7732,13 @@ func TestBuildLocalNetPolSubjRulesEgressNamedPort(t *testing.T) {
 	assert.Equal(t, "ipv4", subj.HostprotRule[0].Ethertype)
 	assert.Equal(t, "tcp", subj.HostprotRule[0].Protocol)
 	assert.Equal(t, "80", subj.HostprotRule[0].FromPort)
+
+	// A named-port entry with no IPs in a family must not emit an empty RIC
+	// rule, which the dataplane would treat as matching any address.
+	resolved.entries[0].ipsV4 = nil
+	subj = &hppv1.HostprotSubj{}
+	cont.buildLocalNetPolSubjRules(subj, "egress", resolved, nil, "", make(map[string]bool))
+	assert.Empty(t, subj.HostprotRule)
 }
 
 func TestBuildLocalNetPolSubjRulesDistinguishesNamedPortsAtSameNumber(t *testing.T) {
@@ -7833,9 +7841,9 @@ func TestBuildLocalNetPolSubjRulesEgressMultipleNamedPorts(t *testing.T) {
 	// 80 and 8080 (two pods), "https" to port 443. Each entry is portScoped.
 	resolved := &resolvedPeerPorts{
 		entries: []resolvedPortEntry{
-			{proto: "tcp", portName: "http", fromPort: "80", portScoped: true},
-			{proto: "tcp", portName: "http", fromPort: "8080", portScoped: true},
-			{proto: "tcp", portName: "https", fromPort: "443", portScoped: true},
+			{proto: "tcp", portName: "http", fromPort: "80", portScoped: true, ipsV4: []string{"10.1.1.10"}},
+			{proto: "tcp", portName: "http", fromPort: "8080", portScoped: true, ipsV4: []string{"10.1.1.11"}},
+			{proto: "tcp", portName: "https", fromPort: "443", portScoped: true, ipsV4: []string{"10.1.1.10"}},
 		},
 	}
 
@@ -7931,7 +7939,7 @@ func TestBuildLocalNetPolSubjRulesIngressNamedPort(t *testing.T) {
 	// Build resolved directly: port entries from the named-port resolution.
 	var entries []resolvedPortEntry
 	for portNum := range portMap {
-		entries = append(entries, resolvedPortEntry{proto: "tcp", fromPort: fmt.Sprintf("%d", portNum)})
+		entries = append(entries, resolvedPortEntry{proto: "tcp", fromPort: fmt.Sprintf("%d", portNum), ipsV4: []string{"1.1.1.3"}})
 	}
 	resolved := &resolvedPeerPorts{
 		entries: entries,
@@ -9159,4 +9167,134 @@ func TestNetworkPolicyRenderPolicyTypes(t *testing.T) {
 			})
 		}
 	}
+}
+
+func dualStackNetPolCont() *testAciController {
+	cont := getContWithEnabledLocalHpp()
+	cont.config.PodSubnet = []string{"10.1.1.1/16", "fd00:1::1/64"}
+	cont.configuredPodNetworkIps.V6.AddRanges([]ipam.IpRange{{
+		Start: net.ParseIP("fd00:1::2"),
+		End:   net.ParseIP("fd00:1::ffff"),
+	}})
+	return cont
+}
+
+func singleFamilyIpBlockNp(cidr string) *v1net.NetworkPolicy {
+	tcp := v1.ProtocolTCP
+	port := intstr.FromInt(80)
+	return &v1net.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "np-ipblock", Namespace: "testns"},
+		Spec: v1net.NetworkPolicySpec{
+			PolicyTypes: []v1net.PolicyType{v1net.PolicyTypeEgress},
+			Egress: []v1net.NetworkPolicyEgressRule{{
+				To:    []v1net.NetworkPolicyPeer{{IPBlock: &v1net.IPBlock{CIDR: cidr}}},
+				Ports: []v1net.NetworkPolicyPort{{Protocol: &tcp, Port: &port}},
+			}},
+		},
+	}
+}
+
+func TestSingleFamilyIpBlockDoesNotEmitOppositeFamilyRule(t *testing.T) {
+	cont := dualStackNetPolCont()
+	cont.run()
+	defer cont.stop()
+	logger := cont.log.WithField("test", "single-family-ipblock")
+
+	for _, tc := range []struct {
+		cidr, want string
+	}{
+		{"fd00:10::/64", "ipv6"},
+		{"192.168.50.0/24", "ipv4"},
+	} {
+		np := singleFamilyIpBlockNp(tc.cidr)
+		egress := np.Spec.Egress[0]
+		resolved := cont.resolveNetPolPeersAndPorts("egress", egress.To, egress.Ports, nil, nil, np, logger)
+
+		subj := apicapi.NewHostprotSubj("uni/tn-test/pol-test", "networkpolicy-egress")
+		cont.buildNetPolSubjRules("0", subj, "egress", resolved, np)
+		rules := subj["hostprotSubj"].Children
+		if assert.Len(t, rules, 1, tc.cidr) {
+			assert.Equal(t, tc.want, rules[0].GetAttrStr("ethertype"))
+			assert.NotEmpty(t, rules[0]["hostprotRule"].Children)
+		}
+
+		local := &hppv1.HostprotSubj{}
+		rics := make(map[string]bool)
+		cont.buildLocalNetPolSubjRules(local, "egress", resolved, egress.To, "testns", rics)
+		if assert.Len(t, local.HostprotRule, 1, tc.cidr) {
+			assert.Equal(t, tc.want, local.HostprotRule[0].Ethertype)
+			assert.NotEmpty(t, local.HostprotRule[0].RsRemoteIpContainer)
+		}
+		assert.Len(t, rics, 1)
+	}
+}
+
+func TestOmittedPeersStillEmitBothFamilies(t *testing.T) {
+	cont := dualStackNetPolCont()
+	cont.run()
+	defer cont.stop()
+	logger := cont.log.WithField("test", "omitted-peers")
+
+	np := singleFamilyIpBlockNp("fd00:10::/64")
+	np.Spec.Egress[0].To = nil
+	egress := np.Spec.Egress[0]
+	resolved := cont.resolveNetPolPeersAndPorts("egress", egress.To, egress.Ports, nil, nil, np, logger)
+
+	subj := apicapi.NewHostprotSubj("uni/tn-test/pol-test", "networkpolicy-egress")
+	cont.buildNetPolSubjRules("0", subj, "egress", resolved, np)
+	assert.Len(t, subj["hostprotSubj"].Children, 2)
+
+	local := &hppv1.HostprotSubj{}
+	cont.buildLocalNetPolSubjRules(local, "egress", resolved, egress.To, "testns", make(map[string]bool))
+	assert.Len(t, local.HostprotRule, 2)
+}
+
+func TestAllNamespacesPeerEmitsBothFamiliesViaPodSubnet(t *testing.T) {
+	cont := dualStackNetPolCont()
+	cont.run()
+	defer cont.stop()
+
+	resolved := &resolvedPeerPorts{
+		addPodSubnetAsRemIp: true,
+		subnetMap:           map[string]bool{"x": true},
+		entries:             []resolvedPortEntry{{proto: "tcp", fromPort: "80"}},
+	}
+	subj := apicapi.NewHostprotSubj("uni/tn-test/pol-test", "networkpolicy-egress")
+	cont.buildNetPolSubjRules("0", subj, "egress", resolved, &v1net.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "np"}})
+	assert.Len(t, subj["hostprotSubj"].Children, 2)
+}
+
+func TestSingleStackOppositeFamilyIpBlockEmitsNoRule(t *testing.T) {
+	cont := getContWithEnabledLocalHpp()
+	cont.run()
+	defer cont.stop()
+	logger := cont.log.WithField("test", "single-stack-opposite-family-ipblock")
+
+	np := singleFamilyIpBlockNp("fd00:10::/64")
+	egress := np.Spec.Egress[0]
+	resolved := cont.resolveNetPolPeersAndPorts("egress", egress.To, egress.Ports, nil, nil, np, logger)
+
+	subj := apicapi.NewHostprotSubj("uni/tn-test/pol-test", "networkpolicy-egress")
+	cont.buildNetPolSubjRules("0", subj, "egress", resolved, np)
+	assert.Empty(t, subj["hostprotSubj"].Children)
+
+	local := &hppv1.HostprotSubj{}
+	rics := make(map[string]bool)
+	cont.buildLocalNetPolSubjRules(local, "egress", resolved, egress.To, "testns", rics)
+	assert.Empty(t, local.HostprotRule)
+	assert.Empty(t, rics)
+}
+
+func TestBuildNetPolSubjRulesSkipsEmptyFamilyNamedPort(t *testing.T) {
+	cont := getContWithEnabledLocalHpp()
+	resolved := &resolvedPeerPorts{
+		noPeers: true,
+		entries: []resolvedPortEntry{
+			{proto: "tcp", portName: "http", fromPort: "80", portScoped: true},
+		},
+	}
+	subj := apicapi.NewHostprotSubj("uni/tn-test/pol-test", "networkpolicy-egress")
+	cont.buildNetPolSubjRules("0", subj, "egress", resolved,
+		&v1net.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "np"}})
+	assert.Empty(t, subj["hostprotSubj"].Children)
 }

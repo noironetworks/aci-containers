@@ -1338,20 +1338,25 @@ func (cont *AciController) buildNetPolSubjRules(ruleName string,
 				entryName = "unspecified"
 			}
 		}
+		wildcard := resolved.noPeers && !entry.portScoped
+		// A hostprotRule without remote IPs allows all addresses, so only a wildcard may emit one.
+		// Other rules need peer addresses in this family or the pod subnet.
+		emitV4 := hasV4 && (wildcard || addPodSubnet || len(entry.ipsV4) > 0)
+		emitV6 := hasV6 && (wildcard || addPodSubnet || len(entry.ipsV6) > 0)
 
 		if entry.proto == "" && entry.fromPort == "" {
-			if hasV4 {
+			if emitV4 {
 				policyRuleName := util.AciNameForKey(ruleName+"-ipv4", "", entryName)
 				cont.buildNetPolSubjRule(subj, policyRuleName, direction,
 					"ipv4", "", "", "", entry.ipsV4, addPodSubnet)
 			}
-			if hasV6 {
+			if emitV6 {
 				policyRuleName := util.AciNameForKey(ruleName+"-ipv6", "", entryName)
 				cont.buildNetPolSubjRule(subj, policyRuleName, direction,
 					"ipv6", "", "", "", entry.ipsV6, addPodSubnet)
 			}
 		} else {
-			if hasV4 {
+			if emitV4 {
 				var prefix string
 				if cont.config.HppOptimization {
 					prefix = ruleName + "-ipv4"
@@ -1362,7 +1367,7 @@ func (cont *AciController) buildNetPolSubjRules(ruleName string,
 				cont.buildNetPolSubjRule(subj, policyRuleName, direction,
 					"ipv4", entry.proto, entry.fromPort, entry.toPort, entry.ipsV4, addPodSubnet)
 			}
-			if hasV6 {
+			if emitV6 {
 				var prefix string
 				if cont.config.HppOptimization {
 					prefix = ruleName + "-ipv6"
@@ -1454,13 +1459,16 @@ func (cont *AciController) buildLocalNetPolSubjRules(
 				ricHash = util.CreateHashFromNetPolPeers(peers, netPolNs)
 			}
 		}
+		addPodSubnet := resolved.addPodSubnetAsRemIp && !entry.portScoped
 
-		if hasV4 {
+		// A hostprotRule without remote IPs allows all addresses, so only a wildcard may emit one.
+		// Other rules need peer addresses in this family or the pod subnet.
+		if hasV4 && (noRic || addPodSubnet || len(entry.ipsV4) > 0) {
 			namePrefix := "ipv4"
 			var ricNameV4 string
 			if !noRic {
 				var ricIpsV4 []string
-				if resolved.addPodSubnetAsRemIp && !entry.portScoped {
+				if addPodSubnet {
 					ricIpsV4 = cont.buildPodSubnetRemoteIps(entry.ipsV4, resolved.ipBlockSubsV4, "ipv4")
 				} else {
 					ricIpsV4 = entry.ipsV4
@@ -1482,12 +1490,12 @@ func (cont *AciController) buildLocalNetPolSubjRules(
 					"ipv4", entry.proto, entry.fromPort, entry.toPort, ricNameV4, nil)
 			}
 		}
-		if hasV6 {
+		if hasV6 && (noRic || addPodSubnet || len(entry.ipsV6) > 0) {
 			namePrefix := "ipv6"
 			var ricNameV6 string
 			if !noRic {
 				var ricIpsV6 []string
-				if resolved.addPodSubnetAsRemIp && !entry.portScoped {
+				if addPodSubnet {
 					ricIpsV6 = cont.buildPodSubnetRemoteIps(entry.ipsV6, resolved.ipBlockSubsV6, "ipv6")
 				} else {
 					ricIpsV6 = entry.ipsV6
