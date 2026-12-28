@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,7 @@ import (
 )
 
 var logFileSize string
+var dropLogFilenamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 func getNodes() (*v1.NodeList, error) {
 	kubeClient := initClientPrintError()
@@ -84,6 +86,10 @@ func getDropLogFile(kubeClient kubernetes.Interface, systemNamespace string) str
 
 	redirectDropLogs, ok := dropLogConfig["opflex_redirect_drop_logs"].(string)
 	if !ok || redirectDropLogs == "" || redirectDropLogs == "syslog" {
+		return ""
+	}
+	if redirectDropLogs == "." || redirectDropLogs == ".." || !dropLogFilenamePattern.MatchString(redirectDropLogs) {
+		fmt.Fprintln(os.Stderr, "[warn] invalid drop log filename, skipping droplog collection")
 		return ""
 	}
 
@@ -597,9 +603,11 @@ func clusterReport(cmd *cobra.Command, args []string) {
 	}
 
 	// Collect drop logs from all nodes if redirected to a file
+	const dropLogDir = "/usr/local/var/lib/opflex-agent-ovs-logs"
+	const legacyDropLogDir = "/usr/local/var/log"
 	dropLogFile := getDropLogFile(kubeClient, systemNamespace)
 	if dropLogFile != "" {
-		fmt.Fprintf(os.Stderr, "Drop log file configured: %s, collecting from all nodes(including rotated files)\n", "/usr/local/var/log/"+dropLogFile)
+		fmt.Fprintf(os.Stderr, "Drop log file configured: %s, collecting from all nodes (including rotated files)\n", dropLogFile)
 	} else {
 		fmt.Fprintln(os.Stderr, "opflex_redirect_drop_logs is not enabled, skipping droplog collection")
 	}
@@ -668,11 +676,19 @@ func clusterReport(cmd *cobra.Command, args []string) {
 					continue
 				}
 			}
-			dropLogDir := "/usr/local/var/log"
-			// List files matching the drop log pattern: dropLogFile and dropLogFile.*
+			// Older opflex-agent images still write to the legacy directory.
+			const listDropLogs = `
+for dir in "$1" "$2"; do
+    [ -d "$dir" ] || continue
+    files=$(find "$dir" -maxdepth 1 -type f \( -name "$3" -o -name "$3.*" \)) || exit 1
+    if [ -n "$files" ]; then
+        printf '%s\n' "$files"
+        exit 0
+    fi
+done`
 			var listBuf bytes.Buffer
 			listArgs := otherNodeArgs(systemNamespace, podName, "opflex-agent",
-				[]string{"find", dropLogDir, "-maxdepth", "1", "(", "-name", dropLogFile, "-o", "-name", dropLogFile + ".*", ")"})
+				[]string{"sh", "-c", listDropLogs, "list-droplogs", dropLogDir, legacyDropLogDir, dropLogFile})
 			listErr := execKubectl(listArgs, &listBuf)
 			if listErr == nil && strings.TrimSpace(listBuf.String()) != "" {
 				files := strings.Split(strings.TrimSpace(listBuf.String()), "\n")
