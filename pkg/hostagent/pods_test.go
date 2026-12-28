@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -174,6 +175,121 @@ func (agent *testHostAgent) doTestPod(t *testing.T, tempdir string,
 		desc, pt.name, "eg")
 	assert.Equal(t, sg, ep.SecurityGroup, desc, pt.name, "secgroup")
 	assert.Equal(t, qp, ep.QosPolicy, desc, pt.name, "qos")
+}
+
+func TestSyncEpsPodDeletedDuringEndpointWrite(t *testing.T) {
+	for _, mode := range []string{"update", "create"} {
+		t.Run(mode, func(t *testing.T) {
+			agent := testAgent()
+			agent.config.OpFlexEndpointDir = t.TempDir()
+			agent.syncEnabled.Store(true)
+			t.Cleanup(func() {
+				agent.epSyncQueue.ShutDown()
+				agent.syncQueue.ShutDown()
+			})
+
+			podID := "test-pod-uid"
+			endpoint := &opflexEndpoint{
+				Uuid:       podID + "_container_eth0",
+				MacAddress: "00:11:22:33:44:55",
+				Attributes: map[string]string{"namespace": "testns", "vm-name": "testpod"},
+			}
+			agent.opflexEps[podID] = []*opflexEndpoint{endpoint}
+			endpointFile := filepath.Join(agent.config.OpFlexEndpointDir, endpoint.Uuid+".ep")
+			if mode == "update" {
+				old := *endpoint
+				old.MacAddress = "00:11:22:33:44:66"
+				if _, err := writeEp(endpointFile, &old); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			type syncResult struct {
+				panicValue any
+				stack      []byte
+				retry      bool
+			}
+			done := make(chan syncResult, 1)
+			agent.epfileMutex.Lock()
+			go func() {
+				result := syncResult{}
+				defer func() {
+					if value := recover(); value != nil {
+						result.panicValue = value
+						result.stack = debug.Stack()
+					}
+					done <- result
+				}()
+				result.retry = agent.syncEps()
+			}()
+
+			// Pause syncEps between timestamp initialization and endpoint writing.
+			deadline := time.NewTimer(5 * time.Second)
+			ticker := time.NewTicker(time.Millisecond)
+			defer deadline.Stop()
+			defer ticker.Stop()
+			deleted := false
+			for !deleted {
+				agent.indexMutex.Lock()
+				ts := agent.podNameToTimeStamps[podID]
+				ready := ts != nil && ((mode == "create" && !ts.epFileCreateTimestamp.IsZero()) ||
+					(mode == "update" && len(ts.epFileUpdateTimestamps) > 0))
+				if ready {
+					agent.podDeletedLocked(pod(podID, "testns", "testpod", "", "", ""))
+					_, exists := agent.podNameToTimeStamps[podID]
+					if exists {
+						agent.indexMutex.Unlock()
+						agent.epfileMutex.Unlock()
+						t.Fatal("pod deletion did not remove the timestamp entry")
+					}
+					deleted = true
+				}
+				agent.indexMutex.Unlock()
+				if deleted {
+					break
+				}
+				select {
+				case result := <-done:
+					agent.epfileMutex.Unlock()
+					t.Fatalf("syncEps returned before endpoint write: %+v", result)
+				case <-deadline.C:
+					agent.epfileMutex.Unlock()
+					t.Fatal("syncEps did not reach the endpoint write")
+				case <-ticker.C:
+				}
+			}
+			agent.epfileMutex.Unlock()
+
+			select {
+			case result := <-done:
+				if result.panicValue != nil {
+					t.Fatalf("syncEps panicked after pod deletion: %v\n%s", result.panicValue, result.stack)
+				}
+				if result.retry {
+					t.Error("syncEps requested an unexpected retry")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("syncEps did not finish")
+			}
+
+			if _, err := os.Stat(endpointFile); err != nil {
+				t.Errorf("endpoint was not written: %v", err)
+			}
+			agent.indexMutex.Lock()
+			_, exists := agent.podNameToTimeStamps[podID]
+			agent.indexMutex.Unlock()
+			if exists {
+				t.Errorf("timestamp entry was recreated for deleted pod %s", podID)
+			}
+
+			if agent.syncEps() {
+				t.Error("endpoint cleanup requested an unexpected retry")
+			}
+			if _, err := os.Stat(endpointFile); !os.IsNotExist(err) {
+				t.Errorf("stale endpoint was not removed: %v", err)
+			}
+		})
+	}
 }
 
 func TestPodSync(t *testing.T) {
