@@ -919,15 +919,24 @@ func (agent *HostAgent) updateEpFileWithClusterIp(as *v1.Service, deleted bool) 
 }
 
 func (agent *HostAgent) getPodKeysFromSm(sm []opflexServiceMapping) []string {
+	addedPodKeys := make(map[string]struct{})
 	var podkeys []string
-	if len(sm) > 0 {
-		podIps := sm[0].NextHopIps
-		for _, ip := range podIps {
+	addIps := func(ips []string) {
+		for _, ip := range ips {
 			podkey, ok := agent.podIpToName[ip]
-			if ok {
-				podkeys = append(podkeys, podkey)
+			if !ok {
+				continue
 			}
+			if _, dup := addedPodKeys[podkey]; dup {
+				continue
+			}
+			addedPodKeys[podkey] = struct{}{}
+			podkeys = append(podkeys, podkey)
 		}
+	}
+	for _, mapping := range sm {
+		addIps(mapping.NextHopIps)
+		addIps(mapping.TerminatingNextHopIps)
 	}
 	return podkeys
 }
