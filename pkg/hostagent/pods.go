@@ -497,20 +497,22 @@ func (agent *HostAgent) syncEps() bool {
 
 				if wrote && err == nil {
 					agent.indexMutex.Lock()
-					agent.log.Debugf("ep file updated for pod: %s, Timestamps: {podCreationNotificationTimestamp=%s, "+
-						"podUpdateNotificationsTimestamps=[%s], epFileUpdateTimestamps=[%s], epFileCreateTimestamp=%s, "+
-						"createNotifyToLastEpFileUpdateDiff=%s, lastNotifyToLastEpFileUpdateDiff=%s, "+
-						"podCreationToLastEpFileUpdateDiff=%s, podCreationTimestamp=%s, "+
-						"podStartTimestamp=%s}", ep.Attributes["vm-name"],
-						agent.podNameToTimeStamps[poduuid].podCreationNotificationTimestamp.Format("2006-01-02T15:04:05Z"),
-						formatTimestamps(agent.podNameToTimeStamps[poduuid].podUpdateNotificationsTimestamps),
-						formatMapTimestamps(agent.podNameToTimeStamps[poduuid].epFileUpdateTimestamps),
-						agent.podNameToTimeStamps[poduuid].epFileCreateTimestamp.Format("2006-01-02T15:04:05Z"),
-						normalizeToMinutes(agent.podNameToTimeStamps[poduuid].createNotifyToLastEpFileUpdateDiff),
-						normalizeToMinutes(agent.podNameToTimeStamps[poduuid].lastNotifyToLastEpFileUpdateDiff),
-						normalizeToMinutes(agent.podNameToTimeStamps[poduuid].podCreationToLastEpFileUpdateDiff),
-						agent.podNameToTimeStamps[poduuid].podCreationTimestamp.Format("2006-01-02T15:04:05Z"),
-						agent.podNameToTimeStamps[poduuid].podStartTimestamp.Format("2006-01-02T15:04:05Z"))
+					if ts := agent.podNameToTimeStamps[poduuid]; ts != nil {
+						agent.log.Debugf("ep file updated for pod: %s, Timestamps: {podCreationNotificationTimestamp=%s, "+
+							"podUpdateNotificationsTimestamps=[%s], epFileUpdateTimestamps=[%s], epFileCreateTimestamp=%s, "+
+							"createNotifyToLastEpFileUpdateDiff=%s, lastNotifyToLastEpFileUpdateDiff=%s, "+
+							"podCreationToLastEpFileUpdateDiff=%s, podCreationTimestamp=%s, "+
+							"podStartTimestamp=%s}", ep.Attributes["vm-name"],
+							ts.podCreationNotificationTimestamp.Format("2006-01-02T15:04:05Z"),
+							formatTimestamps(ts.podUpdateNotificationsTimestamps),
+							formatMapTimestamps(ts.epFileUpdateTimestamps),
+							ts.epFileCreateTimestamp.Format("2006-01-02T15:04:05Z"),
+							normalizeToMinutes(ts.createNotifyToLastEpFileUpdateDiff),
+							normalizeToMinutes(ts.lastNotifyToLastEpFileUpdateDiff),
+							normalizeToMinutes(ts.podCreationToLastEpFileUpdateDiff),
+							ts.podCreationTimestamp.Format("2006-01-02T15:04:05Z"),
+							ts.podStartTimestamp.Format("2006-01-02T15:04:05Z"))
+					}
 					agent.indexMutex.Unlock()
 				}
 
@@ -568,20 +570,22 @@ func (agent *HostAgent) syncEps() bool {
 				agent.nodePodIfEPs[ep.Uuid] = ep
 			}
 			agent.indexMutex.Lock()
-			agent.log.Debugf("ep file Created for pod: %s, Timestamps: {podCreationNotificationTimestamp=%s, "+
-				"podUpdateNotificationsTimestamps=[%s],  epFileUpdateTimestamps=[%s],  epFileCreateTimestamp=%s, "+
-				"createNotifyToLastEpFileUpdateDiff=%s, lastNotifyToLastEpFileUpdateDiff=%s, "+
-				"podCreationToLastEpFileUpdateDiff=%s, podCreationTimestamp=%s, "+
-				"podStartTimestamp=%s}", ep.Attributes["vm-name"],
-				agent.podNameToTimeStamps[poduuid].podCreationNotificationTimestamp.Format("2006-01-02T15:04:05Z"),
-				formatTimestamps(agent.podNameToTimeStamps[poduuid].podUpdateNotificationsTimestamps),
-				formatMapTimestamps(agent.podNameToTimeStamps[poduuid].epFileUpdateTimestamps),
-				agent.podNameToTimeStamps[poduuid].epFileCreateTimestamp.Format("2006-01-02T15:04:05Z"),
-				normalizeToMinutes(agent.podNameToTimeStamps[poduuid].createNotifyToLastEpFileUpdateDiff),
-				normalizeToMinutes(agent.podNameToTimeStamps[poduuid].lastNotifyToLastEpFileUpdateDiff),
-				normalizeToMinutes(agent.podNameToTimeStamps[poduuid].podCreationToLastEpFileUpdateDiff),
-				agent.podNameToTimeStamps[poduuid].podCreationTimestamp.Format("2006-01-02T15:04:05Z"),
-				agent.podNameToTimeStamps[poduuid].podStartTimestamp.Format("2006-01-02T15:04:05Z"))
+			if ts := agent.podNameToTimeStamps[poduuid]; ts != nil {
+				agent.log.Debugf("ep file Created for pod: %s, Timestamps: {podCreationNotificationTimestamp=%s, "+
+					"podUpdateNotificationsTimestamps=[%s],  epFileUpdateTimestamps=[%s],  epFileCreateTimestamp=%s, "+
+					"createNotifyToLastEpFileUpdateDiff=%s, lastNotifyToLastEpFileUpdateDiff=%s, "+
+					"podCreationToLastEpFileUpdateDiff=%s, podCreationTimestamp=%s, "+
+					"podStartTimestamp=%s}", ep.Attributes["vm-name"],
+					ts.podCreationNotificationTimestamp.Format("2006-01-02T15:04:05Z"),
+					formatTimestamps(ts.podUpdateNotificationsTimestamps),
+					formatMapTimestamps(ts.epFileUpdateTimestamps),
+					ts.epFileCreateTimestamp.Format("2006-01-02T15:04:05Z"),
+					normalizeToMinutes(ts.createNotifyToLastEpFileUpdateDiff),
+					normalizeToMinutes(ts.lastNotifyToLastEpFileUpdateDiff),
+					normalizeToMinutes(ts.podCreationToLastEpFileUpdateDiff),
+					ts.podCreationTimestamp.Format("2006-01-02T15:04:05Z"),
+					ts.podStartTimestamp.Format("2006-01-02T15:04:05Z"))
+			}
 			agent.indexMutex.Unlock()
 		}
 	}
