@@ -15,6 +15,7 @@
 package apicapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -137,17 +138,20 @@ type ApicConnection struct {
 	SnatPbrFltrChain        bool // Configure SNAT PBR to use filter-chain
 	FullSyncHook            func()
 
-	dialer        *websocket.Dialer
-	connection    *websocket.Conn
-	client        *http.Client
-	restartCh     chan struct{}
-	subscriptions subIndex
-	syncStore     map[string]*syncObj
-	logger        *logrus.Logger
-	log           *logrus.Entry
-	signer        *signer
-	token         string
-	lldpIfHldr    func(dn, lldpIf string) bool
+	dialer         *websocket.Dialer
+	connection     *websocket.Conn
+	client         *http.Client
+	restartCh      chan struct{}
+	connGeneration uint64
+	genCtx         context.Context // cancellable context for connGeneration
+	genCancel      context.CancelFunc
+	subscriptions  subIndex
+	syncStore      map[string]*syncObj
+	logger         *logrus.Logger
+	log            *logrus.Entry
+	signer         *signer
+	token          string
+	lldpIfHldr     func(dn, lldpIf string) bool
 
 	indexMutex   sync.Mutex
 	syncEnabled  bool
