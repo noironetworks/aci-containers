@@ -1186,3 +1186,218 @@ func TestMultiPortServiceKeepsValidMappingWhenLastPortHasNoBackend(t *testing.T)
 		assert.ElementsMatch(t, st.nextHopIps, sm.NextHopIps)
 	}
 }
+
+func TestGetPodKeysFromSmUnionsAllMappings(t *testing.T) {
+	agent := testAgent()
+	agent.podIpToName = map[string]string{
+		"10.9.0.1": "testns/backend-a",
+		"10.9.0.2": "testns/backend-b",
+	}
+
+	sm := []opflexServiceMapping{
+		{NextHopIps: []string{"10.9.0.1"}},
+		{NextHopIps: []string{"10.9.0.2"}},
+	}
+	keys := agent.getPodKeysFromSm(sm)
+	assert.ElementsMatch(t, []string{"testns/backend-a", "testns/backend-b"}, keys,
+		"ready backends from every mapping, not just the first, must be returned")
+}
+
+func TestGetPodKeysFromSmDeduplicatesSharedBackend(t *testing.T) {
+	agent := testAgent()
+	agent.podIpToName = map[string]string{
+		"10.9.0.1": "testns/backend-a",
+	}
+	// Same backend IP appears in two mappings, e.g. split across EndpointSlices.
+	sm := []opflexServiceMapping{
+		{NextHopIps: []string{"10.9.0.1"}},
+		{NextHopIps: []string{"10.9.0.1"}},
+	}
+	keys := agent.getPodKeysFromSm(sm)
+	assert.Equal(t, []string{"testns/backend-a"}, keys,
+		"a backend present in more than one mapping must not be duplicated")
+}
+
+func TestGetPodKeysFromSmIgnoresUnknownIps(t *testing.T) {
+	agent := testAgent()
+	agent.podIpToName = map[string]string{
+		"10.9.0.1": "testns/backend-a",
+	}
+	// 10.9.0.99 has no podIpToName entry and must be skipped, not error.
+	sm := []opflexServiceMapping{
+		{NextHopIps: []string{"10.9.0.1", "10.9.0.99"}},
+	}
+	keys := agent.getPodKeysFromSm(sm)
+	assert.Equal(t, []string{"testns/backend-a"}, keys)
+}
+
+func TestGetPodKeysFromSmIncludesTerminatingBackends(t *testing.T) {
+	agent := testAgent()
+	agent.podIpToName = map[string]string{
+		"10.9.0.1": "testns/backend-a",
+		"10.9.0.2": "testns/backend-b",
+	}
+	// backend-b is only present via TerminatingNextHopIps here.
+	sm := []opflexServiceMapping{
+		{NextHopIps: []string{"10.9.0.1"}},
+		{TerminatingNextHopIps: []string{"10.9.0.2"}},
+	}
+	keys := agent.getPodKeysFromSm(sm)
+	assert.ElementsMatch(t, []string{"testns/backend-a", "testns/backend-b"}, keys,
+		"a backend present only via TerminatingNextHopIps must still be included")
+}
+
+func TestGetPodKeysFromSmDeduplicatesReadyAndTerminatingSameBackend(t *testing.T) {
+	agent := testAgent()
+	agent.podIpToName = map[string]string{
+		"10.9.0.1": "testns/backend-a",
+	}
+	// Same backend is ready in one mapping and terminating in another.
+	sm := []opflexServiceMapping{
+		{NextHopIps: []string{"10.9.0.1"}},
+		{TerminatingNextHopIps: []string{"10.9.0.1"}},
+	}
+	keys := agent.getPodKeysFromSm(sm)
+	assert.Equal(t, []string{"testns/backend-a"}, keys)
+}
+
+func TestGetPodKeysFromSmEmpty(t *testing.T) {
+	agent := testAgent()
+	assert.Empty(t, agent.getPodKeysFromSm(nil))
+	assert.Empty(t, agent.getPodKeysFromSm([]opflexServiceMapping{}))
+}
+
+// A two-port Service where each port resolves to a disjoint backend via its
+// own EndpointSlice; both backends must receive the Service ClusterIP.
+func TestServiceEptoSerMapMultiMappingDisjointBackends(t *testing.T) {
+	tempdir, err := os.MkdirTemp("", "hostagent_test_")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tempdir)
+
+	agent := setupNilSliceTestAgent(tempdir, nil)
+	defer agent.stop()
+
+	podA := mkPod("poduid-a", "testns", "backend-a", "", "", map[string]string{"app": "backend"})
+	cnimdA := cnimd("testns", "backend-a", "10.9.1.1", "cont-a", "veth-a")
+	agent.epMetadata["testns/backend-a"] =
+		map[string]*metadata.ContainerMetadata{cnimdA.Id.ContId: cnimdA}
+	podA.Status.PodIP = "10.9.1.1"
+	agent.fakePodSource.Add(podA)
+
+	podB := mkPod("poduid-b", "testns", "backend-b", "", "", map[string]string{"app": "backend"})
+	cnimdB := cnimd("testns", "backend-b", "10.9.1.2", "cont-b", "veth-b")
+	agent.epMetadata["testns/backend-b"] =
+		map[string]*metadata.ContainerMetadata{cnimdB.Id.ContId: cnimdB}
+	podB.Status.PodIP = "10.9.1.2"
+	agent.fakePodSource.Add(podB)
+	time.Sleep(10 * time.Millisecond)
+
+	svc := service("split-backend-uid", "testns", "split-backend",
+		"100.9.9.9", "", []int32{18081, 18082})
+	svc.Spec.Ports[0].Name = "port-a"
+	svc.Spec.Ports[1].Name = "port-b"
+	agent.fakeServiceSource.Add(svc)
+
+	portAName, portBName := "port-a", "port-b"
+	portA, portB := int32(18081), int32(18082)
+	tcp := v1.ProtocolTCP
+	ready := true
+	sliceA := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "testns",
+			Name:      "split-backend-a",
+			Labels:    map[string]string{discovery.LabelServiceName: "split-backend"},
+		},
+		Ports: []discovery.EndpointPort{{Name: &portAName, Port: &portA, Protocol: &tcp}},
+		Endpoints: []discovery.Endpoint{{
+			Addresses:  []string{"10.9.1.1"},
+			NodeName:   func() *string { n := "test-node"; return &n }(),
+			Conditions: discovery.EndpointConditions{Ready: &ready},
+		}},
+	}
+	sliceB := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "testns",
+			Name:      "split-backend-b",
+			Labels:    map[string]string{discovery.LabelServiceName: "split-backend"},
+		},
+		Ports: []discovery.EndpointPort{{Name: &portBName, Port: &portB, Protocol: &tcp}},
+		Endpoints: []discovery.Endpoint{{
+			Addresses:  []string{"10.9.1.2"},
+			NodeName:   func() *string { n := "test-node"; return &n }(),
+			Conditions: discovery.EndpointConditions{Ready: &ready},
+		}},
+	}
+	agent.fakeEndpointSliceSource.Add(sliceA)
+	agent.fakeEndpointSliceSource.Add(sliceB)
+
+	tu.WaitFor(t, "multi-mapping-disjoint-backends", time.Second,
+		func(last bool) (bool, error) {
+			aIps := agent.getServiceIPs("poduid-a")
+			bIps := agent.getServiceIPs("poduid-b")
+			return len(aIps) > 0 && len(bIps) > 0, nil
+		})
+
+	assert.Equal(t, []string{"100.9.9.9"}, agent.getServiceIPs("poduid-a"),
+		"backend-a (first mapping) must receive the ClusterIP")
+	assert.Equal(t, []string{"100.9.9.9"}, agent.getServiceIPs("poduid-b"),
+		"backend-b (second, disjoint mapping) must also receive the ClusterIP")
+}
+
+// A backend that is draining (not Ready, Terminating=true) must still
+// receive the Service ClusterIP.
+func TestServiceEptoSerMapIncludesTerminatingBackend(t *testing.T) {
+	tempdir, err := os.MkdirTemp("", "hostagent_test_")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tempdir)
+
+	agent := setupNilSliceTestAgent(tempdir, nil)
+	defer agent.stop()
+
+	pod := mkPod("poduid-term", "testns", "backend-term", "", "", map[string]string{"app": "backend"})
+	cnimdT := cnimd("testns", "backend-term", "10.9.2.1", "cont-term", "veth-term")
+	agent.epMetadata["testns/backend-term"] =
+		map[string]*metadata.ContainerMetadata{cnimdT.Id.ContId: cnimdT}
+	pod.Status.PodIP = "10.9.2.1"
+	agent.fakePodSource.Add(pod)
+	time.Sleep(10 * time.Millisecond)
+
+	svc := service("terminating-backend-uid", "testns", "terminating-backend",
+		"100.9.9.10", "", []int32{18083})
+	svc.Spec.Type = v1.ServiceTypeClusterIP
+	agent.fakeServiceSource.Add(svc)
+
+	port := int32(18083)
+	tcp := v1.ProtocolTCP
+	notReady := false
+	terminating := true
+	slice := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "testns",
+			Name:      "terminating-backend-ep",
+			Labels:    map[string]string{discovery.LabelServiceName: "terminating-backend"},
+		},
+		Ports: []discovery.EndpointPort{{Port: &port, Protocol: &tcp}},
+		Endpoints: []discovery.Endpoint{{
+			Addresses: []string{"10.9.2.1"},
+			NodeName:  func() *string { n := "test-node"; return &n }(),
+			Conditions: discovery.EndpointConditions{
+				Ready:       &notReady,
+				Terminating: &terminating,
+			},
+		}},
+	}
+	agent.fakeEndpointSliceSource.Add(slice)
+
+	tu.WaitFor(t, "terminating-backend", time.Second,
+		func(last bool) (bool, error) {
+			return len(agent.getServiceIPs("poduid-term")) > 0, nil
+		})
+
+	assert.Equal(t, []string{"100.9.9.10"}, agent.getServiceIPs("poduid-term"),
+		"a terminating (draining) backend must still receive the ClusterIP")
+}
