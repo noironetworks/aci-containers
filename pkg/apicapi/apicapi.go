@@ -17,6 +17,7 @@ package apicapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -360,9 +361,38 @@ func (conn *ApicConnection) handleSocketUpdate(apicresp *ApicResponse) {
 	}
 }
 
-func (conn *ApicConnection) restart() {
+func (conn *ApicConnection) currentGeneration() uint64 {
 	conn.indexMutex.Lock()
-	if conn.restartCh != nil {
+	defer conn.indexMutex.Unlock()
+	return conn.connGeneration
+}
+
+// currentGenCtx returns the context and number of the currently-active
+// connection generation. Falls back to context.Background() before the
+// first connection attempt has started.
+func (conn *ApicConnection) currentGenCtx() (context.Context, uint64) {
+	conn.indexMutex.Lock()
+	defer conn.indexMutex.Unlock()
+	if conn.genCtx == nil {
+		return context.Background(), conn.connGeneration
+	}
+	return conn.genCtx, conn.connGeneration
+}
+
+func (conn *ApicConnection) cancelCurrentGen() {
+	conn.indexMutex.Lock()
+	cancel := conn.genCancel
+	conn.indexMutex.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (conn *ApicConnection) restart(generation uint64) {
+	conn.indexMutex.Lock()
+	if conn.connGeneration != generation {
+		conn.log.Debug("Ignoring restart request from a stale connection generation")
+	} else if conn.restartCh != nil {
 		conn.log.Debug("Restarting connection")
 		close(conn.restartCh)
 		conn.restartCh = nil
@@ -570,7 +600,12 @@ func (conn *ApicConnection) runConn(stopCh <-chan struct{}) {
 	odevQueueStop := make(chan struct{})
 	priorityQueueStop := make(chan struct{})
 	syncHook := make(chan fullSync, 1)
+
+	// Generation/context were already established by Run() before login/dial.
+	conn.indexMutex.Lock()
+	generation := conn.connGeneration
 	conn.restartCh = restart
+	conn.indexMutex.Unlock()
 
 	go func() {
 		defer conn.connection.Close()
@@ -582,11 +617,11 @@ func (conn *ApicConnection) runConn(stopCh <-chan struct{}) {
 			var closeErr *websocket.CloseError
 			if errors.As(err, &closeErr) {
 				conn.log.Info("Websocket connection closed: ", closeErr.Code)
-				conn.restart()
+				conn.restart(generation)
 				break
 			} else if err != nil {
 				conn.log.Error("Could not read web socket message:", err)
-				conn.restart()
+				conn.restart(generation)
 				break
 			} else {
 				conn.handleSocketUpdate(&apicresp)
@@ -665,7 +700,7 @@ func (conn *ApicConnection) runConn(stopCh <-chan struct{}) {
 	for value, object := range conn.syncStore {
 		if !(conn.getSyncObject(value, object)) {
 			hasErr = true
-			conn.restart()
+			conn.restart(generation)
 			break
 		}
 	}
@@ -673,7 +708,7 @@ func (conn *ApicConnection) runConn(stopCh <-chan struct{}) {
 		for value, subscription := range conn.subscriptions.subs {
 			if !(conn.subscribe(value, subscription, false)) {
 				hasErr = true
-				conn.restart()
+				conn.restart(generation)
 				break
 			}
 		}
@@ -694,7 +729,7 @@ func (conn *ApicConnection) runConn(stopCh <-chan struct{}) {
 			version, err := conn.GetVersion()
 			if err != nil {
 				conn.log.Error("Error while getting APIC version: ", err, " Restarting connection...")
-				conn.restart()
+				conn.restart(generation)
 			} else {
 				conn.log.Debug("Cached version:", conn.CachedVersion, " New version:", version)
 				if ApicVersion != version {
@@ -714,6 +749,7 @@ func (conn *ApicConnection) runConn(stopCh <-chan struct{}) {
 	}
 
 	closeConn := func(stop bool) {
+		conn.cancelCurrentGen()
 		close(queueStop)
 		close(odevQueueStop)
 
@@ -861,6 +897,15 @@ func (conn *ApicConnection) Run(stopCh <-chan struct{}) {
 				"host": conn.Apic[conn.ApicIndex],
 			}).Info("Connecting to APIC")
 
+			// New generation before login/dial, so login never inherits a
+			// context already cancelled by the previous attempt's teardown.
+			genCtx, genCancel := context.WithCancel(context.Background())
+			conn.indexMutex.Lock()
+			conn.connGeneration++
+			conn.genCtx = genCtx
+			conn.genCancel = genCancel
+			conn.indexMutex.Unlock()
+
 			for dn := range conn.subscriptions.subs {
 				conn.subscriptions.subs[dn].childSubs = make(map[string]subComponent)
 			}
@@ -995,7 +1040,7 @@ func (conn *ApicConnection) checkLeafReboot() {
 	}
 	if reboot {
 		conn.log.Infof("Restarting APIC connection because of leaf reboot")
-		conn.restart()
+		conn.restart(conn.currentGeneration())
 	}
 }
 
@@ -1008,16 +1053,20 @@ func (conn *ApicConnection) checkLeafReboot() {
 func (conn *ApicConnection) sendHTTPSRequestToAPIC(method string, uri string, body []byte, contentType string,
 	restart bool, exceptionStatusCode []int) (*http.Response, error) {
 	url := fmt.Sprintf("https://%s%s", conn.Apic[conn.ApicIndex], uri)
+	// Captured once per logical request (including retries), so a late
+	// failure is judged against the generation that issued it, not whichever
+	// one is current by the time the failure is observed.
+	reqCtx, reqGeneration := conn.currentGenCtx()
 	retry := 0
 
 	for {
 		// Construct new request for each retry.
 		reqBody := bytes.NewReader(body)
-		req, err := http.NewRequest(method, url, reqBody)
+		req, err := http.NewRequestWithContext(reqCtx, method, url, reqBody)
 		if err != nil {
 			conn.log.Error("Could not create request:", err)
 			if restart {
-				conn.restart()
+				conn.restart(reqGeneration)
 			}
 			return nil, err
 		}
@@ -1032,9 +1081,13 @@ func (conn *ApicConnection) sendHTTPSRequestToAPIC(method string, uri string, bo
 
 		resp, err := conn.client.Do(req)
 		if err != nil {
+			if reqCtx.Err() != nil {
+				conn.log.Debug("Aborting request because its connection generation ended: ", err)
+				return nil, err
+			}
 			conn.log.Error("Failed to send request to APIC: ", err)
 			if restart {
-				conn.restart()
+				conn.restart(reqGeneration)
 			}
 			return nil, err
 		}
@@ -1055,7 +1108,7 @@ func (conn *ApicConnection) sendHTTPSRequestToAPIC(method string, uri string, bo
 				conn.log.Errorf("Maximum retry for %s exceeded", req.URL.String())
 				complete(resp)
 				if restart {
-					conn.restart()
+					conn.restart(reqGeneration)
 				}
 				return resp, fmt.Errorf("Got error response from APIC")
 			}
@@ -1071,7 +1124,12 @@ func (conn *ApicConnection) sendHTTPSRequestToAPIC(method string, uri string, bo
 			jitter := time.Duration(rand.Int63n(int64(20 * time.Second)))
 			backoffDuration := base + jitter
 			conn.log.Debugf("Waiting %v before retry attempt %d", backoffDuration, retry)
-			time.Sleep(backoffDuration)
+			select {
+			case <-time.After(backoffDuration):
+			case <-reqCtx.Done():
+				conn.log.Debug("Aborting retry backoff because its connection generation ended")
+				return resp, reqCtx.Err()
+			}
 			continue
 		}
 
@@ -1080,7 +1138,7 @@ func (conn *ApicConnection) sendHTTPSRequestToAPIC(method string, uri string, bo
 			conn.logErrorResp("Error response from APIC ", resp)
 			complete(resp)
 			if restart {
-				conn.restart()
+				conn.restart(reqGeneration)
 			}
 			return resp, fmt.Errorf("Got error response from APIC")
 		}
