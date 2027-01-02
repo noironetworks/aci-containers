@@ -63,10 +63,12 @@ type HostAgent struct {
 	vethMutex            sync.Mutex
 	ipamMutex            sync.Mutex
 	epfileMutex          sync.Mutex
+	tepPoolMu            sync.RWMutex
 	snatPolicyLabelMutex sync.RWMutex
 	snatPolicyCacheMutex sync.RWMutex
 	proactiveConfMutex   sync.Mutex
 
+	tepPools               []tepPool
 	opflexEps              map[string][]*opflexEndpoint
 	opflexServices         map[string]*opflexService
 	epMetadata             map[string]map[string]*md.ContainerMetadata

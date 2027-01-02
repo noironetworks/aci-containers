@@ -205,6 +205,12 @@ func (env *K8sEnvironment) PrepareRun(stopCh <-chan struct{}) (bool, error) {
 	env.agent.updateOpflexConfig()
 	go env.agent.runTickers(stopCh)
 
+	if !env.agent.config.ChainedMode {
+		if err := env.agent.startTepPoolInformer(env.kubeClient, stopCh); err != nil {
+			env.agent.log.WithError(err).Warn("Could not start TEP pool informer")
+		}
+	}
+
 	if env.agent.integ_test == nil && !env.agent.config.ChainedMode {
 		go env.agent.watchRebootConf(stopCh)
 	}
